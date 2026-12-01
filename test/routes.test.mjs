@@ -141,6 +141,22 @@ test('the state route lists roots with git state and live config', async (t) => 
   assert.equal(answer.body.config.maxRoots, 16)
 })
 
+test('the state route reports how many skills each sharing root contributes', async (t) => {
+  const { repo, store, snapshot } = await fixture(t)
+  await store.write(WORKSPACE, [
+    { alias: 'on', path: repo, mode: 'readwrite', skillsEnabled: true },
+    { alias: 'off', path: join(repo, 'src'), mode: 'readwrite', skillsEnabled: false },
+  ])
+  const box = {}
+  const counting = { ...snapshot, skillCountOf: (path) => (path === repo ? 7 : undefined) }
+  registerRoutes(makeContext(box), deps(store, counting))
+
+  const answer = await call(route(box, STATE_ROUTE), 'GET')
+  const roots = answer.body.workspaces[0].roots
+  assert.equal(roots.find((root) => root.alias === 'on').skills, 7)
+  assert.equal('skills' in roots.find((root) => root.alias === 'off'), false, 'an off root reports no count')
+})
+
 test('the state route reads the configuration on every request', async (t) => {
   const { store, snapshot } = await fixture(t)
   const box = {}

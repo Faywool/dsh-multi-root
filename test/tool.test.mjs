@@ -37,6 +37,23 @@ async function fixture() {
   return { base, workspace, api, docs, store, snapshot, tool, call }
 }
 
+test('list counts the skills a sharing root contributes to the session', async () => {
+  const { call, docs, store, workspace } = await fixture()
+  await mkdir(join(docs, '.claude', 'skills', 'alpha'), { recursive: true })
+  await writeFile(join(docs, '.claude', 'skills', 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: one\n---\n')
+  await mkdir(join(docs, '.claude', 'skills', 'beta'), { recursive: true })
+  await writeFile(join(docs, '.claude', 'skills', 'beta', 'SKILL.md'), '---\nname: beta\ndescription: two\n---\n')
+  await store.write(workspace, [{ alias: 'docs', path: docs, mode: 'readwrite', skillsEnabled: true }])
+
+  const text = await call({ action: 'list' })
+  assert.match(text, /\| skills \|/, 'the count gets a column')
+  const cells = text.split('\n')
+    .find((line) => line.startsWith('| docs '))
+    .split('|')
+    .map((cell) => cell.trim())
+  assert.equal(cells[4], '2')
+})
+
 test('the tool is a plain definition with a string output', async () => {
   const { tool } = await fixture()
   assert.equal(tool.name, 'workspace_roots')

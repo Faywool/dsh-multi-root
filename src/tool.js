@@ -14,7 +14,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { dirname, join, sep } from 'node:path'
 import { sessionDirectory } from './context.js'
 import { canonicalKey, dshHome, describeError, isAbsolutePath } from './util.js'
-import { findRootIndex, MAX_COMMAND_LENGTH, moveRoot, normaliseAliasId, normalizeRoot, planAttach, sanitizeRoots } from './roots.js'
+import { findRootIndex, MAX_COMMAND_LENGTH, moveRoot, normaliseAliasId, normalizeRoot, planAttach } from './roots.js'
 import { renderRootsTable, TOOL_NAME } from './prompt.js'
 
 export { TOOL_NAME }
@@ -53,6 +53,7 @@ function render({ workspacePath, roots, snapshot, maxChars }) {
     workspacePath,
     roots,
     gitStatus: (path) => snapshot.gitStatus(path),
+    skills: (path) => snapshot.skillCountOf?.(path),
     maxChars,
     heading: 'Attached workspace roots',
   })
@@ -226,8 +227,7 @@ export function createRootsTool({ ctx, store, snapshot, configOf, logger }) {
       return '`alias` applies to a single path; attach multiple paths without it or call once per root.'
     }
 
-    const existing = await store.list(workspacePath)
-    const accepted = []
+    const candidates = []
     const rejected = []
     for (const raw of requested) {
       const candidate = raw.trim().replace(/[\\/]+$/, '')
@@ -240,24 +240,41 @@ export function createRootsTool({ ctx, store, snapshot, configOf, logger }) {
         rejected.push(`${raw} — it is the primary workspace directory, not an additional root`)
         continue
       }
-      const normalized = normalizeRoot({
-        path: candidate,
-        alias: requested.length === 1 ? args?.alias : undefined,
-        mode: args?.mode,
-      }, existing.concat(accepted))
-      if (!normalized.ok) {
-        rejected.push(`${raw} — ${normalized.reason}`)
-        continue
-      }
-      accepted.push(normalized.root)
+      candidates.push({ raw, candidate })
     }
 
-    if (accepted.length === 0) {
+    if (candidates.length === 0) {
       return `Nothing was attached.\n${rejected.map((entry) => `- ${entry}`).join('\n')}`
     }
 
-    const plan = planAttach(existing, accepted, config.maxRoots)
-    await store.write(workspacePath, plan.roots)
+    // The directories are checked above, outside the transaction, because they
+    // stat the disk. The alias and duplicate decisions happen inside it, against
+    // the list as it is at write time: two windows attaching at once used to
+    // each write a full replacement, and the later write erased the earlier one.
+    const outcome = await store.updateRoots(workspacePath, (roots) => {
+      const accepted = []
+      for (const { raw, candidate } of candidates) {
+        const normalized = normalizeRoot({
+          path: candidate,
+          alias: requested.length === 1 ? args?.alias : undefined,
+          mode: args?.mode,
+        }, roots.concat(accepted))
+        if (!normalized.ok) {
+          rejected.push(`${raw} — ${normalized.reason}`)
+          continue
+        }
+        accepted.push(normalized.root)
+      }
+      if (accepted.length === 0) return { rejected }
+      const plan = planAttach(roots, accepted, config.maxRoots)
+      return { roots: plan.roots, plan, rejected }
+    })
+
+    if (outcome.plan === undefined) {
+      return `Nothing was attached.\n${rejected.map((entry) => `- ${entry}`).join('\n')}`
+    }
+
+    const plan = outcome.plan
     await snapshot.refresh()
 
     const parts = []
@@ -293,15 +310,21 @@ export function createRootsTool({ ctx, store, snapshot, configOf, logger }) {
     if (selector === undefined) {
       return 'action "detach" needs `target` (an id, alias or absolute path), or `all: true`.'
     }
-    const index = findRootIndex(existing, selector)
-    if (index === -1) {
-      return `No attached root matches "${selector}". Attached roots: ${existing.map((root) => root.alias).join(', ')}.`
-    }
-    const [removed] = existing.splice(index, 1)
-    await store.write(workspacePath, existing)
+    const outcome = await store.updateRoots(workspacePath, (roots) => {
+      const index = findRootIndex(roots, selector)
+      if (index === -1) {
+        return {
+          error: `No attached root matches "${selector}". Attached roots: `
+            + `${roots.map((root) => root.alias).join(', ') || '(none)'}.`,
+        }
+      }
+      const [removed] = roots.splice(index, 1)
+      return { roots, removed }
+    })
+    if (outcome.error !== undefined) return outcome.error
     await snapshot.refresh()
-    return `Detached ${removed.alias} (${removed.path}).\n\n`
-      + render({ workspacePath, roots: existing, snapshot, maxChars: config.promptMaxChars })
+    return `Detached ${outcome.removed.alias} (${outcome.removed.path}).\n\n`
+      + render({ workspacePath, roots: outcome.roots, snapshot, maxChars: config.promptMaxChars })
   }
 
   /**
@@ -331,19 +354,25 @@ export function createRootsTool({ ctx, store, snapshot, configOf, logger }) {
     if (selector === undefined) {
       return `action "${action}" needs \`target\`: the id, alias or absolute path of an attached root.`
     }
-    const existing = await store.list(workspacePath)
-    const index = findRootIndex(existing, selector)
-    if (index === -1) {
-      return `No attached root matches "${selector}". Attached roots: `
-        + `${existing.map((root) => root.alias).join(', ') || '(none)'}.`
-    }
-    const outcome = change(existing[index], existing)
-    if (!outcome.ok) return outcome.reason
-    const roots = outcome.roots ?? existing
-    await store.write(workspacePath, roots)
+    // The lookup and the write share one transaction: another window writing
+    // between them used to lose whichever change landed first.
+    const outcome = await store.updateRoots(workspacePath, (roots) => {
+      const index = findRootIndex(roots, selector)
+      if (index === -1) {
+        return {
+          error: `No attached root matches "${selector}". Attached roots: `
+            + `${roots.map((root) => root.alias).join(', ') || '(none)'}.`,
+        }
+      }
+      const result = change(roots[index], roots)
+      if (!result.ok) return { error: result.reason }
+      const next = result.roots ?? roots
+      return { roots: next, note: result.note, alias: next[index]?.alias ?? selector }
+    })
+    if (outcome.error !== undefined) return outcome.error
     await snapshot.refresh()
-    const head = outcome.note === undefined ? `Updated ${roots[index]?.alias ?? selector}.` : outcome.note
-    return `${head}\n\n` + render({ workspacePath, roots, snapshot, maxChars: config.promptMaxChars })
+    const head = outcome.note === undefined ? `Updated ${outcome.alias}.` : outcome.note
+    return `${head}\n\n` + render({ workspacePath, roots: outcome.roots, snapshot, maxChars: config.promptMaxChars })
   }
 
   /**
@@ -569,10 +598,13 @@ export function createRootsTool({ ctx, store, snapshot, configOf, logger }) {
       return `The legacy store at ${file} contains no usable roots.`
     }
 
-    const existing = await store.list(workspacePath)
-    const plan = planAttach(existing, collected, config.maxRoots)
-    await store.write(workspacePath, sanitizeRoots(plan.roots))
+    const outcome = await store.updateRoots(workspacePath, (roots) => {
+      const plan = planAttach(roots, collected, config.maxRoots)
+      return { roots: plan.roots, plan }
+    })
     await snapshot.refresh()
+
+    const plan = outcome.plan
 
     const parent = commonParent(collected.map((root) => root.path))
     const lines = [

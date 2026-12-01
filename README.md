@@ -76,6 +76,8 @@ workspace_roots(action="import")        # 从旧版插件的遗留存储迁移
 
 仓库若在 `.claude/skills`、`.agents/skills` 或 `.dsh/skills` 下带技能（一个目录一个 `SKILL.md`），把该根的 `skillsEnabled` 打开，这些技能就会出现在模型能看到的技能列表里——读的是该仓库自己的文件，不复制、不缓存正文。技能服务缺失时这条功能静默消失，其余照常。
 
+打开了技能的根会在三处带上计数：提示词表格的 `skills` 列、面板里仓库徽章的 `skills N`、`/multi-root list` 的 `skills:on(N)`。计数只看目录里的 `SKILL.md`（上限 512 KB），不读正文，结果在快照里缓存 30 秒；关掉技能开关的根不显示数字，重新打开会立刻重算。
+
 技能名按根加了命名空间：`api-review`、`web-review` 互不覆盖，两个仓库有同名技能也都能叫到。分隔符必须是连字符——DSH 只接受 kebab-case 的技能名（`/^[a-z0-9]+(?:-[a-z0-9]+)*$/`），冒号之类会让她整个 provider 报 `invalid skill name` 并让本轮运行失败。每个候选还必须带 `invocation: { modelInvocable: true, userInvocable: true }`：宿主在拼技能目录时会直接读 `skill.invocation.modelInvocable`，缺了就是 `Cannot read properties of undefined (reading 'modelInvocable')`，同样整轮失败。命名空间默认等于别名，用 `namespace` 动作（或面板的「Skill Namespace」菜单项）单独改——改显示名不会连带改掉模型已经学会的技能名。
 
 ### 跨仓库找文件
@@ -201,7 +203,7 @@ Run /multi-root mode legacy readwrite, or write somewhere else.
         enabled: true        # 总开关
         maxRoots: 16         # 每个工作区最多几个根，上限 64
         injectPrompt: true   # 是否把根表注入系统提示
-        promptMaxChars: 4000 # 根表的字符预算，超了从尾部丢行
+        promptMaxChars: 30000 # 根表 + 各仓 AGENTS.md 的字符预算，超了从尾部丢行
         showGit: true        # 是否带上 git 分支 / 脏标记
 ```
 
@@ -236,7 +238,9 @@ Run /multi-root mode legacy readwrite, or write somewhere else.
 
 - 原子写（临时文件 + rename）
 - 文件损坏时挪成 `.corrupt-<时间戳>` 并当空表继续
-- 旧版（`version: 1`，没有 `id`）读到时会就地升级到 `version: 2` 并写回，所以 id 一次生成、长期不变
+- 旧版（`version: 1`，没有 `id`）读到时会升级到 `version: 2`，且升级写回在跨进程锁内重读一遍再落盘，不会覆盖掉另一窗口刚做的修改——所以 id 一次生成、长期不变
+- 跨进程锁：写操作先抢 `<store>.lock`（`wx` 打开），拿不到就等，最多 2 秒后降级为无锁写；锁文件 mtime 超过 10 秒视为上一个进程崩了，直接接管
+- 读失败（Windows 上文件被别的进程占用等）返回上一份成功读到的副本；写路径相反，读不出来就报错，绝不拿空表覆盖好数据
 - 绝不写 DSH 自己的存储
 
 ## 三级止血
@@ -250,13 +254,13 @@ Run /multi-root mode legacy readwrite, or write somewhere else.
 ## 开发
 
 ```powershell
-npm test     # 87 个用例，不需要装 DSH
+npm test     # 143 个用例，不需要装 DSH
 npm run check  # 对 src 下每个文件跑 node --check（不需要构建）
 ```
 
 改完 `src/client.js` 之后，**页面上刷新是没用的**。宿主按 `mtime`/`ctime`/`size` 给客户端包算一个指纹，把它写进 URL（`/plugins/??<id>/client.js&rev=<hash>`），再用 `cache-control: public, max-age=31536000, immutable` 发出去；同一个指纹就是同一份字节，浏览器会记一年。指纹只在两种情况下变：插件这行重启，或者有人调用 `ctx.clientModules.rebuilt(id)`。
 
-这个插件默认开了 `devReload`（`DEFAULTS.devReload = true`，安装版只是多一个空转的 `fs.watch`）：它 watch 自己的客户端包，文件一变就调 `rebuilt()`，指纹和 URL 一起换新，打开的页面会拿到新代码。**它自己要先生效一次，靠的是重启应用**——改完之后重启一次 DSH，之后改 `src/client.js` 就不必再重启了。如果没生效，日志里会有：
+这个插件默认开了 `devReload`（`DEFAULTS.devReload = true`，安装版只是多一个空转的 `fs.watch`）：它 watch 包里的 `src/client.js`，文件一变就调 `rebuilt()`，指纹和 URL 一起换新，打开的页面会拿到新代码。**注意宿主实际发给浏览器的不是这个文件**：它会把 bundle 复制到临时目录再按指纹发出去，所以盯宿主那份副本看不到任何变化，这也是为什么 watch 的必须是包内的源文件。**它自己要先生效一次，靠的是重启应用**——改完之后重启一次 DSH，之后改 `src/client.js` 就不必再重启了。如果没生效，日志里会有：
 
 ```
 [dsh-multi-root] client hot reload is watching C:\…\src\client.js
@@ -274,11 +278,11 @@ $env:DSH_MULTI_ROOT_DEBUG = "1"   # 启动 DSH 后 stderr 会出现 [dsh-multi-r
 仓库结构：
 
 ```
-src/index.js     host 入口：配置、快照、六个贡献（设置/提示词/两个工具/命令/skills/路由）
+src/index.js     host 入口：配置、快照、各条贡献（设置/提示词/四个工具/只读守卫/命令/skills/路由/热重载）
 src/client.js    client 半边：sidebar.footer.action、shell.overlay、settings.section
 src/routes.js    HTTP 路由：state / browse / file，同源校验与路径边界
 src/roots.js     纯函数：id、别名、模式、排序、容量
-src/store.js     $DSH_HOME/storages/dsh_multi_root.json，原子写、损坏隔离、v1→v2 升级
+src/store.js     $DSH_HOME/storages/dsh_multi_root.json，原子写、跨进程锁、读容错、损坏隔离、v1→v2 升级
 src/skills.js    技能 provider，把每个根的技能以 aliasId-技能名 暴露
 src/prompt.js    会话提示里的根表与仓库笔记
 src/tool.js      workspace_roots 工具
@@ -286,7 +290,7 @@ src/find-tool.js workspace_find 工具
 src/browse.js    只读目录/文件读取与跨根搜索
 src/command.js   /multi-root 命令
 src/dev-reload.js 客户端包热重载（watch + clientModules.rebuilt）
-test/            87 个用例（node --test）
+test/            143 个用例（node --test）
 docs/DESIGN.md   架构、与上游的能力对照、真机踩过的坑
 ```
 
@@ -299,6 +303,7 @@ docs/DESIGN.md   架构、与上游的能力对照、真机踩过的坑
 - **Windows 上沙箱不能给进程追加可写目录**，所以 `mode: readwrite` 不会真的扩权。若你的权限预设是默认的 `workspace-write`，模型对额外仓库的写入仍会被拦；把权限预设调到能覆盖这些路径，或用本插件确认路径后再手动改。
 - **这是"多根工作区"，不是"多根 sandbox"**。旧插件靠替换 `ctx.fs` / `ctx.sandbox` 做到了后者，代价是 DSH 一升级就整组塌掉；本插件不做这个交换。
 - **面板里的浏览是只读的**（列表 + 文本预览），没有编辑器和 git 操作按钮；git 只显示分支与脏标记。
+- **`mode: readonly` 是护栏，不是权限系统**。它在工具执行期检查参数里的绝对路径，只认 Windows 盘符/UNC 与 POSIX 的 `/`，判断不出来就放行（fail open）；写文件仍然要过 DSH 自己的沙箱。
 - **worktrees / LSP / 自动审查没有实现**。worktrees 服务会用 agent 的当前 cwd 作源仓库并"走进"新 worktree（会改会话 cwd），与本插件"不动 cwd"的前提冲突，因此暂缓。
 
 ## 为什么是 JavaScript 而不是 TypeScript
@@ -311,7 +316,7 @@ docs/DESIGN.md   架构、与上游的能力对照、真机踩过的坑
 | 随 DSH 升级的失败面 | 编译器版本、打包器配置、产物格式、sourcemap 对齐 | 只有运行时本身 |
 | `link:` 安装 | 得先 `pnpm build`，改了源码不重编就不生效 | 改完重载插件即可 |
 | client 半边 | `dsh.client` + 打包成 `window.__ModuleLoader__` 工厂 | 同样手写成工厂形态（`src/client.js`），只是不经过打包器 |
-| 类型安全 | 编译期 | JSDoc + `node --check`，行为由 83 个测试兜住 |
+| 类型安全 | 编译期 | JSDoc + `node --check`，行为由 143 个测试兜住 |
 
 DSH 的插件加载器并不是"编译 TS 再执行"，它 `require`/`import` 的是已经可执行的 JS。上游之所以要 TS，是因为它需要跨 20 多个子路径共享类型、并且要把 client 半边打包。本插件只有一个包、一个 host 入口、一个 client 入口，多一层构建只是多一层会随 DSH 版本一起漂移的依赖。
 
@@ -327,10 +332,11 @@ DSH 的插件加载器并不是"编译 TS 再执行"，它 `require`/`import` �
 2026-11-12T09:22:39.266Z [dsh-multi-root] mounted settings, prompt, tool, workspace_find, /multi-root, panel; schema loaded; roots are stored in …
 ```
 
-两个踩过的坑，写在这里省得再踩：
+三个踩过的坑，写在这里省得再踩：
 
 1. **工具必须用 `ctx.inject(['tools'], scoped => scoped.tools.register(...))` 注册。** 直接 `service(ctx, 'tools').register(...)` 看起来成功了（连重复注册都会被拒），但注册落在插件自己的 layer 里，任何 agent 都解析不到——工具列表里就是没有。
 2. **`src/` 顶层不能有 `await`。** 加载器走同步 `require()`，模块图里只要有一个顶层 await 就 `ERR_REQUIRE_ASYNC_MODULE`，宿主拿不到 `Config`/`apply`，插件条目显示 `status: absent`。`test/require.test.mjs` 守这条。
+3. **宿主侧的整条功能"凭空消失"**（提示词里没有根表、设置页没有本插件的分节、面板数据不自动刷新）而日志里还打着 `mounted …`：说明这些注册在 `apply()` 返回之前就被注销了。根因是把 `ctx.effect()` 当成"卸载时执行"，而它是**立即执行、返回值才是清理器**；本插件曾因此在注册完成的同一行把自己注销掉，现已修复。若仍出现，先确认 profile 里的 `link:` 指向当前源码，再重载插件。
 
 界面相关的两个现象：
 

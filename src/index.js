@@ -106,7 +106,7 @@ function mount(ctx, configOf) {
   const logger = ctx.logger
   const git = new GitStatusCache({ logger })
   const store = new RootStore({ file: storePath(process.env), logger })
-  const snapshot = new RootSnapshot({ store, git, logger })
+  const snapshot = new RootSnapshot({ store, git, logger, configOf })
 
   // Prime the mirror without blocking the mount: the first prompt assembly
   // simply omits the table, and every one after the read completes has it.
@@ -376,6 +376,7 @@ function sectionText(configOf, snapshot, context) {
       gitStatus: config.showGit ? (path) => snapshot.gitStatus(path) : undefined,
       commands: commandLines(roots, (path) => snapshot.commandsOf(path)),
       notes: (path) => snapshot.agentsOf(path),
+      skills: (path) => snapshot.skillCountOf?.(path),
       maxChars: config.promptMaxChars,
     })
   } catch {

@@ -253,6 +253,23 @@ test('the tool explains a workspace with no roots and an unknown alias', async (
   )
 })
 
+test('the result cap is a hard cap across directories, not per directory', async (t) => {
+  const tree = await temporaryTree()
+  t.after(() => rm(tree, { recursive: true, force: true }))
+  const repo = join(tree, 'repo')
+  for (let index = 0; index < 6; index += 1) {
+    const directory = join(repo, `package-${index}`)
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, `file-${index}.txt`), 'needle\n', 'utf8')
+  }
+
+  const result = await grepRoots([root(repo, 'api')], 'needle', { maxResults: 2 })
+  assert.equal(result.ok, true)
+  assert.equal(result.matches.length, 2, 'stops at the requested number of matches')
+  assert.equal(result.stoppedBy, 'results')
+  assert.equal(result.filesScanned, 2, 'no further files are read once the cap is reached')
+})
+
 test('the switch defaults to on, survives writes, and can be turned back on', async (t) => {
   const tree = await temporaryTree()
   t.after(() => rm(tree, { recursive: true, force: true }))

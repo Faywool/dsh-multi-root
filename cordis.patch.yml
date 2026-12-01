@@ -27,9 +27,11 @@
         maxRoots: 16
         # Whether the attached-root table is added to the model-facing prompt.
         injectPrompt: true
-        # Byte cap for that table, so a pathological root list cannot crowd out
-        # the rest of the prompt.
-        promptMaxChars: 4000
+        # Char cap for the table plus the per-root AGENTS.md notes. The notes are
+        # all-or-nothing: when they do not fit, only the table is emitted and the
+        # per-repo rules silently stop reaching the model. Six PSREF roots carry
+        # ~20k chars of AGENTS.md, so this must stay well above that.
+        promptMaxChars: 30000
         # Read each root's git branch and dirty flag for the table. Costs one
         # short `git` invocation per root, cached in-process.
         showGit: true

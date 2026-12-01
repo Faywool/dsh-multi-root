@@ -502,10 +502,10 @@ export async function grepRoots(roots, pattern, options = {}) {
       return { ...empty, elapsedMs: Date.now() - started, reason: `"${raw}" is not a valid regular expression` }
     }
   } else {
-    const needle = ignoreCase ? raw : raw
+    const lowerNeedle = raw.toLowerCase()
     matchLine = ignoreCase
-      ? (line) => line.toLowerCase().includes(raw.toLowerCase())
-      : (line) => line.includes(needle)
+      ? (line) => line.toLowerCase().includes(lowerNeedle)
+      : (line) => line.includes(raw)
   }
 
   const matches = []
@@ -610,8 +610,12 @@ export async function grepRoots(roots, pattern, options = {}) {
             break
           }
         }
-        if (stoppedBy === 'results') break
+        // Leaving only the inner loop kept walking the next directory after the
+        // result cap was reached: `maxResults` stopped being a cap, and the
+        // remaining budget was spent reading files nobody asked for.
+        if (stoppedBy !== undefined) break
       }
+      if (stoppedBy !== undefined) break
     }
   }
 

@@ -36,7 +36,7 @@ DSH 的 `ctx.shell`、`permissionPresets`、所有文件工具、sandbox-policy�
 export function guard(ctx, label, register) {
   try {
     const dispose = register()
-    if (typeof dispose === 'function') ctx.effect(() => dispose())
+    if (typeof dispose === 'function') ctx.effect(() => dispose)
     return true
   } catch (error) {
     debug(`${label} could not be registered: ${message}`)
@@ -70,7 +70,7 @@ export function apply(ctx, input) {
   "workspaces": {
     "d:/work/main-repo": {
       "path": "D:/work/main-repo",
-      "updatedAt": 1700000000000,
+      "updatedAt": "2026-11-12T09:38:12.229Z",
       "roots": [
         {
           "id": "6f1c1f7e-0a1d-4f4b-9d2a-6c8f0d3b5e11",
@@ -87,13 +87,13 @@ export function apply(ctx, input) {
 }
 ```
 
-`id` 是稳定身份（UUID），所有写操作按 `id → alias → 绝对路径` 命中；`alias` 只是给人看的标签，`aliasId` 是技能命名空间。版本号是 2：读到 v1 时会先补齐 `id`/`aliasId`/`skillsEnabled`/`addedAt` 再**立刻写回**，否则每次读取都会重新生成 id。
+`id` 是稳定身份（UUID），所有写操作按 `id → alias → 绝对路径` 命中；`alias` 只是给人看的标签，`aliasId` 是技能命名空间。版本号是 2：读到 v1 时会先补齐 `id`/`aliasId`/`skillsEnabled`/`addedAt` 再写回（在存储锁内重读一次再决定要不要写），否则每次读取都会重新生成 id。
 
 派生别名保留目录名原本的大小写（`PSREF_Backend` 不会变成 `psref_backend`），只有唯一性判定是小写不敏感的——`Api` 与 `api` 不能共存，先来的保留原拼写，后到的折成 `api-2`。`aliasId` 相反：它是技能名的前缀，必须是小写 kebab，所以那里仍然强制折叠。
 
 为什么是路径：工作区 id 在 `workspace.json` 里，但插件不该读它（那是官方存储）；而会话给我们的唯一稳定信息就是 `cwd`。`canonicalKey()` 统一分隔符、去尾斜杠、Windows 下小写，于是 `D:\WS` 与 `d:/ws/` 命中同一条。
 
-所有写操作走 `RootStore` 内部的一条 promise 链串行化，避免并发 `attach` 互相覆盖。
+所有写操作走 `RootStore` 的两层串行化：进程内是一条 promise 链，进程外是 `<store>.json.lock`（`open(…, 'wx')` 独占创建）。`updateRoots(workspace, mutate)` 把「读该工作区的根列表 → 改 → 写回」整段放进锁里，所以两个 DSH 窗口同时 `attach` 时，后一个能看见前一个刚写下的列表，而不是拿着同一份旧列表整体覆盖。锁只是尽力而为：等 2 秒拿不到就降级为无锁执行（宁可偶尔丢一次更新，也不能让面板点不动），超过 10 秒的锁视为进程已死并接管。读路径在文件被占用时返回上一次读到的副本，写路径仍严格报错——用空表覆盖好数据比抛错更糟。
 
 ## 4. 提示词注入点
 
@@ -117,7 +117,11 @@ text: (context) => sectionText(configOf, snapshot, context)
 
 提示词装配是**同步**的，而存储读取是异步的。所以 `RootSnapshot` 在启动时与每 5 秒（`REFRESH_INTERVAL_MS`）重读一次 store 建 Map；`attach` / `detach` / `import` 成功后立即 `snapshot.refresh()`，保证下一次装配看到新值。git 状态单独走 `GitStatusCache`（TTL 5 秒），`peek()` 同步取，避免装配期阻塞。
 
-`setInterval` 会 `unref()`，并通过 `ctx.effect()` 在插件卸载时清掉，不会拖住进程退出。
+刷新是**单飞行**的：定时器、每次工具调用、面板轮询都可能同时要一次刷新，慢根（网络盘、冷 `git`）上会叠成两轮全量扫描、后完成的覆盖先完成的。`refresh()` 因此只允许一轮在跑，并发调用者 await 同一个 promise。git 列关掉（`showGit: false`）时不再 spawn 任何 `git status`——面板不读它，每 5 秒每个根起一个进程是纯开销。
+
+`setInterval` 会 `unref()`，并通过 `ctx.effect(() => stop)` 把清理器交给插件 fiber，卸载时清掉，不会拖住进程退出。
+
+同一轮刷新还会数一次每个根贡献的技能数（`#countSkills` → `skillCountOf()`），供提示词表格、面板徽章和 `/multi-root list` 同步读取。计数只对 `skillsEnabled: true` 的根做，实现上只 `stat` 各技能目录下的 `SKILL.md`（`isFile()` 且 ≤ 512 KB）而不读正文——刷新每 5 秒一次，读文件会把每次刷新放大成几十次磁盘 IO。结果带 30 秒 TTL 复用；某根关掉共享时条目立刻删除，所以重新打开会重新计数，而不是沿用旧值。
 
 ## 6. 与上游的能力对照
 
@@ -126,7 +130,7 @@ text: (context) => sectionText(configOf, snapshot, context)
 | 一个工作区多个根 | ✅ | ✅ |
 | 提示词注入根表 | ✅ | ✅ |
 | 模型自助增删根 | ✅（命令） | ✅（工具 + `/multi-root`） |
-| 每根读写模式 | ✅ | ✅（仅提示词层面） |
+| 每根读写模式 | ✅ | ✅（提示词声明 + 写入工具的执行期拦截，见 ⑧） |
 | 从旧存储迁移 | ❌ | ✅ `action: import` |
 | 每个根的 `AGENTS.md` 摘要 | ✅ | ✅（提示词附录，1200 字/根） |
 | 侧栏左下角入口 + 弹窗 | ✅ | ✅（`sidebar.footer.action` + `shell.overlay`） |
@@ -181,15 +185,17 @@ DSH 0.2.2 不要求客户端插件有构建产物：`package.json` 里 `exports[
 
 | 路由 | 方法 | 作用 |
 |---|---|---|
-| `/dsh-multi-root/state` | GET / POST | 读全部工作区（`workspaceRegistry.list()` 与根表并集，空工作区也列）与 git；写 `attach` / `detach` / `mode` / `alias` / `skills` / `namespace` / `move` / `reveal`，一律按 `id` 寻址 |
+| `/dsh-multi-root/state` | GET / POST | 读全部工作区（`workspaceRegistry.list()` 与根表并集，空工作区也列）与 git；写 `attach` / `detach` / `mode` / `alias` / `skills` / `namespace` / `move` / `reveal`，一律按 `id` → `alias` → 绝对路径寻址 |
 | `/dsh-multi-root/browse` | GET | 列某个**已登记根**下的一层目录 |
 | `/dsh-multi-root/file` | GET | 读某个已登记根里的文本文件（256 KB 截断、二进制拒读） |
 
-跨源 POST 一律 403，比较的是 `webServer.getOrigin()`；路径逃逸（`..`）由 `resolveInside()` 用 `path.relative()` 判边界，只允许落在已登记根内部。
+跨源 POST 一律 403，比较的是 `webServer.getOrigin()`（没有 `Origin` 头时按本机请求放行，因为面板本身走 same-origin fetch）；路径逃逸（`..`）由 `resolveInside()` 用 `path.relative()` 判边界，只允许落在已登记根内部。
+
+两个只读 handler（`browse` / `file`）把 `resolveRoot(...).then(async …)` 的第二个参数换成链尾 `.catch(...)`：`then` 的双参写法只接上一个 promise 的 rejection，接不住 async 回调体自己抛的错，那种情况下请求会挂在那里没有响应（Node 22 还会把未处理的 rejection 升级成进程级错误）。
 
 client 侧的 fail-soft 与 host 侧同构：`ctx.get('slots')` 包在 try 里、每个槽位单独 try/catch、`pickDirectory()` 缺失时提示手输路径。任何一个槽位注册失败，只丢那个入口。
 
-## 8. 八条用真机换来的教训
+## 8. 九条用真机换来的教训
 
 **① 工具必须走 scoped inject。** `service(ctx, 'tools').register(def)` 看起来完全成功：返回 disposer、重复注册还会被拒（`tool "workspace_roots" is already registered`），但注册落在插件自己的 layer 里，`tools.view(undefined).knownNames` 里没有它，任何 agent 都解析不到。正确写法是 `ctx.inject(['tools'], scoped => scoped.tools.register(def))`——这也是 windows-mcp 等第三方插件的写法。诊断时不要只看 `register()` 有没有抛，要看"下一步的 agent 工具列表里有没有它"。
 
@@ -201,15 +207,18 @@ client 侧的 fail-soft 与 host 侧同构：`ctx.get('slots')` 包在 try 里�
 
 **⑤ skill provider 返回的名字必须是 kebab-case，且每个候选要带 `invocation`。** `@deepseek-ai/dsh-skill` 用 `/^[a-z0-9]+(?:-[a-z0-9]+)*$/` 校验候选名，一个不合格就让**整轮运行**失败（`skill provider "dsh-multi-root" returned invalid skill name "web-backend:api-test"`），而不是只忽略那个技能。所以命名空间分隔符只能用 `-`，并且两段（aliasId 与目录名）都要过一遍 `kebab()`。修完名字还会撞上第二道门：宿主拼技能目录时直接读 `skill.invocation.modelInvocable`（`skills.map(skill => ({ …, modelInvocable: skill.invocation.modelInvocable }))`），候选缺 `invocation` 就是 `Cannot read properties of undefined (reading 'modelInvocable')`，同样整轮失败——所以 `list()` 的候选和 `get()` 的 `SkillDefinition` 都要带 `invocation: { modelInvocable: true, userInvocable: true }`（`SkillSummary` 的类型里这个字段是必需的）。容器一旦报这类错，用户看到的是"发 Prompt 直接失败"，比面板里的任何问题都刺眼——这也是"插件坏了不能影响 DSH"这条约束的直接体现：一个字段漏了，整个 provider 连坐。
 
-**⑥ 客户端包按文件指纹缓存一年，刷页面救不了。** `@deepseek-ai/dsh-client-modules` 把每个客户端包按 `mtime`/`ctime`/`size` 算成 12 位指纹（`framedHash("plugin-artifact", …)`），写进 URL：`/plugins/??<id>/client.js&rev=<hash>`，并回 `cache-control: public, max-age=31536000, immutable`。字节也在 reconcile 时读进内存，和 URL 一起冻结。于是"改完文件 → 用户按 Ctrl+R"看到的永远是旧包：URL 没变、缓存是 immutable、服务端那份内存还是旧的。指纹只在两种情况下变——插件这行重启（`reconcilePackage`），或者有人调用 `clientModules.rebuilt(id)`（HMR 走的就是这条）。`dsh.client` 本身只接受 `platform`/`inject`/`external`/`immediately`，没有自定义入口路径或手写哈希的余地。所以本插件加了 `devReload`：watch 自己的包，变了就 `rebuilt()`，指纹换了、URL 换了、页面自动拿新代码。另外 `cordis.patch.yml` 里的配置是 DSH 启动时读入的，改配置必须重启应用，热重载插件不够——这点用 `maxRoots: 3` 实测过：改完 patch、只重启插件行，`/state` 仍报 16。
+**⑥ 客户端包按文件指纹缓存一年，刷页面救不了。** `@deepseek-ai/dsh-client-modules` 把每个客户端包按 `mtime`/`ctime`/`size` 算成 12 位指纹（`framedHash("plugin-artifact", …)`），写进 URL：`/plugins/??<id>/client.js&rev=<hash>`，并回 `cache-control: public, max-age=31536000, immutable`。字节也在 reconcile 时读进内存，和 URL 一起冻结。于是"改完文件 → 用户按 Ctrl+R"看到的永远是旧包：URL 没变、缓存是 immutable、服务端那份内存还是旧的。指纹只在两种情况下变——插件这行重启（`reconcilePackage`），或者有人调用 `clientModules.rebuilt(id)`（HMR 走的就是这条）。`dsh.client` 本身只接受 `platform`/`inject`/`external`/`immediately`，没有自定义入口路径或手写哈希的余地。所以本插件加了 `devReload`：watch 包内的 `src/client.js`，变了就 `rebuilt()`，指纹换了、URL 换了、页面自动拿新代码。**要 watch 的是包内源文件，不是宿主服务的那一份**：后者在临时目录里，是 `rebuilt()` 的产物而不是输入，盯它既看不到任何源码改动，还会把重发布自己的回声当成新变化。另外 `cordis.patch.yml` 里的配置是 DSH 启动时读入的，改配置必须重启应用，热重载插件不够——这点用 `maxRoots: 3` 实测过：改完 patch、只重启插件行，`/state` 仍报 16。
 
 **⑦ 预算要按"真正会读的文件"计数，否则一个 glob 就能把它烧光。** 第一版 `grepRoots` 对每个 dirent 都 `filesVisited += 1`，包括目录和 glob 不会选中的文件；实测 `glob="*.cs"` 在六仓工作区里 301 毫秒就撞上 20000 的 visited 上限，`filesScanned` 还是 0——结果看起来像"没有匹配"，其实是"一个文件都没读"。现在只有通过目录过滤和 glob 的普通文件才计数，二进制扩展名（`.png`/`.dll`/`.zip` 等）在读之前就跳过，实测六仓全量扫描从"20000 上限 + 0 命中"变成 42542 个文件、8 秒扫完。**教训：任何"给用户看的预算数字"都要和"实际工作量"同口径，否则报告本身就是误导。**
 
-**⑧ 只读不是提示词，是执行期的一条守卫。** `mode: readonly` 原先只写进提示词，模型照写不误。`ctx.tools.guard(fn)` 是宿主提供的执行期钩子：`fn(execution)` 返回字符串即拒绝、返回 `undefined` 即放行。坑与工具注册同源——守卫必须挂在 **scoped** `ctx.inject(['tools'], …)` 上，直接 `ctx.get('tools').guard(…)` 会落在插件自己的 layer，agent 继承不到。判定只认能明确解析出的**绝对路径**（递归扫参数里的字符串，最多 24 条），解析不出来就放行（fail open）：宁可漏拦，也不要因为一次误判把正常写入拦掉——"不拖垮开发"比"完全阻断"优先。
+**⑧ 只读不是提示词，是执行期的一条守卫。** `mode: readonly` 原先只写进提示词，模型照写不误。`ctx.tools.guard(fn)` 是宿主提供的执行期钩子：`fn(execution)` 返回字符串即拒绝、返回 `undefined` 即放行。坑与工具注册同源——守卫必须挂在 **scoped** `ctx.inject(['tools'], …)` 上，直接 `ctx.get('tools').guard(…)` 会落在插件自己的 layer，agent 继承不到。判定只认能明确解析出的**绝对路径**（递归扫参数里的字符串，最多 24 条），解析不出来就放行（fail open）：宁可漏拦，也不要因为一次误判把正常写入拦掉——"不拖垮开发"比"完全阻断"优先。绝对路径两种写法都要认（`C:\…`/`\\server\…` 与 `/home/…`）：早先只认 Windows 形式，于是 macOS/Linux 上每条绝对路径都被当成相对路径，守卫等于没有。
+
+**⑨ `ctx.effect()` 的回调是立即执行的，返回值才是清理器。** Cordis 的语义是"register a cleanup-aware effect：`execute` runs immediately；它产生的 disposer 在 fiber 卸载或返回的 disposer 被调用时执行"。本插件曾经写成 `ctx.effect(() => { dispose() })`，本意是"卸载时再清理"，实际是在注册完成的同一行就把贡献注销掉：设置页表单、提示词里的根表、会话监听、5 秒刷新定时器全都在 `apply()` 返回之前消失，而且没有任何报错、日志里还打着 `mounted settings`。判定只需要看回调的返回值——`fiber._execute()` 里 function → 收集为 disposer，`null`/`undefined` → 忽略，其他非对象 → `TypeError('Invalid effect')`。所以正确写法只有两种：`ctx.effect(() => dispose)` 或 `ctx.effect(() => () => { … })`；把 `dispose()` 写进函数体就是"注册完立刻反注册"。这个错误能躲过 129 个用例，是因为测试里的 fake 把 `effect() {}` 写成了空实现——**fake 必须复刻真实语义（立即执行 + 收集返回值），否则它保护的是错误而不是行为**。
 
 ## 9. 验证手段
 
-- `node --test`：**129 个用例**（roots 8 / store 6 / prompt 8 / tool 18 / apply 9 / routes 18 / client 6 / require 2 / id 9 / dev-reload 4 / grep 17 / build 7 / git 8 / manifest 3 / readonly-guard 9），覆盖改名去重、id 稳定性、预算裁剪、损坏恢复、并发写、注册失败隔离、路由鉴权与路径逃逸、client 半边四个槽位的注册与渲染、客户端包热重载的降级路径、内容搜索的 glob 语义与预算、构建命令识别、跨根 git 读取、只读守卫的放行与拒绝。不需要装 DSH 就能跑。
+- `node --test`：**143 个用例**（roots 8 / store 8 / prompt 10 / tool 19 / apply 9 / routes 19 / client 6 / require 2 / id 9 / dev-reload 5 / grep 15 / build 7 / git 8 / manifest 3 / readonly-guard 9 / lifecycle 3 / snapshot 3），覆盖改名去重、id 稳定性、预算裁剪、损坏恢复、并发写、注册失败隔离、路由鉴权与路径逃逸、client 半边四个槽位的注册与渲染、effect 生命周期（贡献在 `apply()` 之后仍然存活、fiber 卸载时才释放）、刷新单飞行、内容搜索的 glob 语义与硬上限、跨根 dev-reload 实际监听的路径、构建命令识别、跨根 git 读取、只读守卫的放行与拒绝。不需要装 DSH 就能跑。
+- 反向验证：把五处修复逐条改回旧写法，`lifecycle` / `snapshot` / `grep` / `store` / `dev-reload` 五个测试文件会从 27 pass 变成 **27 pass / 6 fail**，失败的正是对应的六条用例。新用例必须"在旧代码上会红"才算数。
 - probe profile：复制 profile、junction 出 node_modules、只加本插件，起真实实例确认 `apply() reached` 与 `mounted …`，且宿主正常监听端口。
 - `--dump-config`：确认补丁行被 loader 接受，且组合树里只有我们这一行新增。
 - 真机：`GET /dsh-multi-root/state` 返回 200 与 6 个根；`cordis_inspect_query` 的 `Slots/listSubTree` 里 `sidebar.footer.action` / `shell.overlay` / `settings.section` 的 occupants 都有本插件且 `active: true`；`workspace_roots` / `workspace_find` / `workspace_grep` / `workspace_git` 出现在模型工具列表里并能真实调用。

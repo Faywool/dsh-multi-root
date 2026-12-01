@@ -46,11 +46,14 @@ export function sectionWorkspacePath(context) {
  * @param {readonly string[]} [input.commands] - detected build/test lines, one per root.
  * @param {(path: string) => string | undefined} [input.notes]
  *   - a synchronous lookup of a root's own AGENTS.md text.
+ * @param {(path: string) => number | undefined} [input.skills]
+ *   - a synchronous lookup of how many skills a root contributes; undefined
+ *     when that root keeps its skills to itself.
  * @param {number} [input.maxChars] - character budget for the whole table.
  * @param {string} [input.heading] - title line, so prompt and tool output can differ.
  * @returns {string} the table, or an empty string when there is nothing to say.
  */
-export function renderRootsTable({ workspacePath, roots, gitStatus, commands, notes, maxChars = 4000, heading }) {
+export function renderRootsTable({ workspacePath, roots, gitStatus, commands, notes, skills, maxChars = 4000, heading }) {
   if (!Array.isArray(roots) || roots.length === 0) return ''
   const title = heading ?? 'Additional workspace roots (attached with dsh-multi-root)'
   const preamble = [title, '']
@@ -61,7 +64,16 @@ export function renderRootsTable({ workspacePath, roots, gitStatus, commands, no
   const withGit = typeof gitStatus === 'function'
     && roots.some((root) => gitStatus(root.path) !== undefined)
 
-  const columns = withGit ? ['alias', 'path', 'mode', 'git'] : ['alias', 'path', 'mode']
+  // A root that keeps its skills to itself reports no number, so the column
+  // exists only when at least one root shares them.
+  const skillsOf = typeof skills === 'function' ? skills : undefined
+  const withSkills = skillsOf !== undefined
+    && roots.some((root) => typeof skillsOf(root.path) === 'number')
+
+  const columns = ['alias', 'path', 'mode']
+  if (withGit) columns.push('git')
+  if (withSkills) columns.push('skills')
+
   const rows = roots.map((root) => {
     const row = [root.alias, root.path, root.mode]
     if (withGit) {
@@ -72,6 +84,10 @@ export function renderRootsTable({ workspacePath, roots, gitStatus, commands, no
         const divergence = `${status.ahead ? ` ↑${status.ahead}` : ''}${status.behind ? ` ↓${status.behind}` : ''}`
         row.push(`${status.branch}${status.dirty ? '*' : ''}${divergence}`)
       }
+    }
+    if (withSkills) {
+      const count = skillsOf(root.path)
+      row.push(typeof count === 'number' ? String(count) : '—')
     }
     return row
   })
@@ -89,8 +105,11 @@ export function renderRootsTable({ workspacePath, roots, gitStatus, commands, no
     'These paths are absolute and outside the primary workspace directory.',
     '`readwrite` roots may be edited and used for commands; `readonly` roots must only be read.',
     'A `*` after a branch name means the working tree has uncommitted changes.',
-    'Use the `workspace_roots` tool to list, attach or detach roots.',
   ]
+  if (withSkills) {
+    footer.push('The `skills` column counts the skills that root contributes to this session; `—` means it shares none.')
+  }
+  footer.push('Use the `workspace_roots` tool to list, attach or detach roots.')
 
   const budget = Number.isFinite(maxChars) && maxChars > 0 ? maxChars : 4000
 
@@ -115,17 +134,17 @@ export function renderRootsTable({ workspacePath, roots, gitStatus, commands, no
 
   const extras = commandsSection + notesSection
 
-  const fixed = [...preamble, ...header, ...footer].join('\n').length + extras.length
+  const fixed = [...preamble, ...header, ...footer].join('\n').length
 
   for (let count = rows.length; count >= 0; count -= 1) {
     const included = rows.slice(0, count)
     const omitted = rows.length - count
     const notice = omitted === 0
       ? ''
-      : `\n\n… ${omitted} more root(s) omitted to stay within the prompt budget.`
+      : `\n\n… ${omitted} more root(s) omitted to stay within the prompt budget.${extras === '' ? '' : ' Repository notes were dropped too — raise promptMaxChars if the repo rules matter.'}`
     const body = included.map(emit).join('\n')
     const roomForExtras = omitted === 0 ? extras : ''
-    const total = fixed - (omitted === 0 ? 0 : extras.length) + body.length + notice.length + roomForExtras.length
+    const total = fixed + body.length + notice.length + roomForExtras.length
     if (count === 0 || total <= budget) {
       return [...preamble, ...header, body, ...footer].join('\n') + notice + roomForExtras
     }

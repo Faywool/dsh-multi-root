@@ -43,6 +43,28 @@ test('git metadata adds a branch column when available', () => {
   assert.match(text, /main\*/)
 })
 
+test('the skills column counts what each root shares', () => {
+  const text = renderRootsTable({
+    workspacePath: 'D:\\ws',
+    roots: ROOTS,
+    skills: (path) => (path.includes('backend') ? 12 : undefined),
+  })
+  assert.match(text, /\| skills \|/)
+  const cells = (alias) => text.split('\n')
+    .find((line) => line.startsWith(`| ${alias} `))
+    .split('|')
+    .map((cell) => cell.trim())
+  assert.equal(cells('backend')[4], '12', 'the sharing root shows its count')
+  assert.equal(cells('documents')[4], '—', 'a root that shares nothing shows a dash')
+  assert.match(text, /`—` means it shares none/)
+})
+
+test('the skills column is omitted when no root shares skills', () => {
+  const text = renderRootsTable({ workspacePath: 'D:\\ws', roots: ROOTS, skills: () => undefined })
+  assert.doesNotMatch(text, /\| skills \|/)
+  assert.doesNotMatch(text, /shares none/)
+})
+
 test('the budget drops rows from the end instead of overflowing', () => {
   const many = Array.from({ length: 40 }, (_, index) => ({
     alias: `root-${index}`,

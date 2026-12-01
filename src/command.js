@@ -67,7 +67,10 @@ export function registerCommand({ ctx, commands, store, snapshot, configOf, logg
           const lines = roots.map((root, index) => {
             const git = snapshot.gitStatus(root.path)
             const suffix = git?.branch ? ` (${git.branch}${git.dirty ? '*' : ''})` : ''
-            const skills = root.skillsEnabled === true ? ' skills:on' : ''
+            const count = root.skillsEnabled === true ? snapshot.skillCountOf?.(root.path) : undefined
+            const skills = root.skillsEnabled === true
+              ? ` skills:on${typeof count === 'number' ? `(${count})` : ''}`
+              : ''
             return `${index + 1}. ${root.alias} [${root.mode}${skills}] ${root.path}${suffix}`
           })
           return { kind: 'success', text: `${roots.length} repository(ies) attached to ${workspace}:\n${lines.join('\n')}` }
@@ -77,25 +80,39 @@ export function registerCommand({ ctx, commands, store, snapshot, configOf, logg
           if (rest.length === 0) return { kind: 'error', text: 'Usage: /multi-root attach <absolute path>' }
           const problem = await directoryProblem(rest)
           if (problem !== undefined) return { kind: 'error', text: problem }
-          const plan = planAttach(roots, [{ path: rest }], config.maxRoots)
-          if (plan.added.length === 0 && plan.replaced === 0) {
-            return { kind: 'error', text: `\`${rest}\` is already attached (or the limit of ${config.maxRoots} is reached).` }
-          }
-          await store.write(workspace, plan.roots)
+          // The plan is computed inside the store transaction so the cap check
+          // and the write see the same list as a concurrent panel attach.
+          const outcome = await store.updateRoots(workspace, (roots) => {
+            const plan = planAttach(roots, [{ path: rest }], config.maxRoots)
+            if (plan.added.length === 0 && plan.replaced.length === 0) {
+              return { error: `\`${rest}\` is already attached (or the limit of ${config.maxRoots} is reached).` }
+            }
+            return { roots: plan.roots, plan }
+          })
+          if (outcome.error !== undefined) return { kind: 'error', text: outcome.error }
           await snapshot.refresh()
-          const alias = plan.added[0] ?? plan.roots.find((root) => root.path.toLowerCase() === rest.toLowerCase())?.alias
-          return { kind: 'success', text: `Attached \`${alias}\` for ${rest}. New sessions see it in the prompt; this one sees it on the next step.` }
+          const alias = outcome.plan.added[0]
+            ?? outcome.plan.roots.find((root) => root.path.toLowerCase() === rest.toLowerCase())?.alias
+          return {
+            kind: 'success',
+            text: `Attached \`${alias ?? rest}\` for ${rest}. New sessions see it in the prompt; this one sees it on the next step.`,
+          }
         }
 
         if (action === 'detach') {
           if (rest.length === 0) return { kind: 'error', text: 'Usage: /multi-root detach <id, alias or absolute path>' }
-          const index = findRootIndex(roots, rest)
-          if (index === -1) return { kind: 'error', text: `No attached repository matches \`${rest}\`.` }
-          const removed = roots[index]
-          const kept = roots.filter((_root, position) => position !== index)
-          await store.write(workspace, kept)
+          const outcome = await store.updateRoots(workspace, (roots) => {
+            const index = findRootIndex(roots, rest)
+            if (index === -1) return { error: `No attached repository matches \`${rest}\`.` }
+            const [removed] = roots.splice(index, 1)
+            return { roots, removed }
+          })
+          if (outcome.error !== undefined) return { kind: 'error', text: outcome.error }
           await snapshot.refresh()
-          return { kind: 'success', text: `Detached \`${removed.alias}\`. ${kept.length} repository(ies) remain.` }
+          return {
+            kind: 'success',
+            text: `Detached \`${outcome.removed.alias}\`. ${outcome.roots.length} repository(ies) remain.`,
+          }
         }
 
         if (action === 'alias' || action === 'rename') {
@@ -104,16 +121,19 @@ export function registerCommand({ ctx, commands, store, snapshot, configOf, logg
           if (target === undefined || name === '') {
             return { kind: 'error', text: 'Usage: /multi-root alias <id, alias or path> <new alias>' }
           }
-          const index = findRootIndex(roots, target)
-          if (index === -1) return { kind: 'error', text: `No attached repository matches \`${target}\`.` }
-          if (roots.some((root, position) => position !== index && root.alias.toLowerCase() === name.toLowerCase())) {
-            return { kind: 'error', text: `Another repository already uses \`${name}\`.` }
-          }
-          const previous = roots[index].alias
-          roots[index] = { ...roots[index], alias: name }
-          await store.write(workspace, roots)
+          const outcome = await store.updateRoots(workspace, (roots) => {
+            const index = findRootIndex(roots, target)
+            if (index === -1) return { error: `No attached repository matches \`${target}\`.` }
+            if (roots.some((root, position) => position !== index && root.alias.toLowerCase() === name.toLowerCase())) {
+              return { error: `Another repository already uses \`${name}\`.` }
+            }
+            const previous = roots[index].alias
+            roots[index] = { ...roots[index], alias: name }
+            return { roots, previous }
+          })
+          if (outcome.error !== undefined) return { kind: 'error', text: outcome.error }
           await snapshot.refresh()
-          return { kind: 'success', text: `Renamed \`${previous}\` to \`${name}\`.` }
+          return { kind: 'success', text: `Renamed \`${outcome.previous}\` to \`${name}\`.` }
         }
 
         if (action === 'mode') {
@@ -121,12 +141,15 @@ export function registerCommand({ ctx, commands, store, snapshot, configOf, logg
           if (target === undefined || (mode !== 'readwrite' && mode !== 'readonly')) {
             return { kind: 'error', text: 'Usage: /multi-root mode <id, alias or path> readwrite|readonly' }
           }
-          const index = findRootIndex(roots, target)
-          if (index === -1) return { kind: 'error', text: `No attached repository matches \`${target}\`.` }
-          roots[index] = { ...roots[index], mode }
-          await store.write(workspace, roots)
+          const outcome = await store.updateRoots(workspace, (roots) => {
+            const index = findRootIndex(roots, target)
+            if (index === -1) return { error: `No attached repository matches \`${target}\`.` }
+            roots[index] = { ...roots[index], mode }
+            return { roots, alias: roots[index].alias }
+          })
+          if (outcome.error !== undefined) return { kind: 'error', text: outcome.error }
           await snapshot.refresh()
-          return { kind: 'success', text: `\`${roots[index].alias}\` is now ${mode}.` }
+          return { kind: 'success', text: `\`${outcome.alias}\` is now ${mode}.` }
         }
 
         if (action === 'skills') {
@@ -134,13 +157,21 @@ export function registerCommand({ ctx, commands, store, snapshot, configOf, logg
           if (target === undefined) {
             return { kind: 'error', text: 'Usage: /multi-root skills <id, alias or path> [on|off]' }
           }
-          const index = findRootIndex(roots, target)
-          if (index === -1) return { kind: 'error', text: `No attached repository matches \`${target}\`.` }
-          const next = state === undefined ? roots[index].skillsEnabled !== true : state === 'on'
-          roots[index] = { ...roots[index], skillsEnabled: next }
-          await store.write(workspace, roots)
+          const outcome = await store.updateRoots(workspace, (roots) => {
+            const index = findRootIndex(roots, target)
+            if (index === -1) return { error: `No attached repository matches \`${target}\`.` }
+            const next = state === undefined ? roots[index].skillsEnabled !== true : state === 'on'
+            roots[index] = { ...roots[index], skillsEnabled: next }
+            return { roots, alias: roots[index].alias, path: roots[index].path, next }
+          })
+          if (outcome.error !== undefined) return { kind: 'error', text: outcome.error }
           await snapshot.refresh()
-          return { kind: 'success', text: `Skills from \`${roots[index].alias}\` are now ${next ? 'on' : 'off'}.` }
+          const count = outcome.next === true ? snapshot.skillCountOf?.(outcome.path) : undefined
+          return {
+            kind: 'success',
+            text: `Skills from \`${outcome.alias}\` are now ${outcome.next ? 'on' : 'off'}.`
+              + (typeof count === 'number' ? ` This repository contributes ${count} skill(s).` : ''),
+          }
         }
 
         if (action === 'namespace' || action === 'alias-id' || action === 'aliasid') {
@@ -148,18 +179,24 @@ export function registerCommand({ ctx, commands, store, snapshot, configOf, logg
           if (target === undefined || raw === undefined) {
             return { kind: 'error', text: 'Usage: /multi-root namespace <id, alias or path> <alias-id>' }
           }
-          const index = findRootIndex(roots, target)
-          if (index === -1) return { kind: 'error', text: `No attached repository matches \`${target}\`.` }
-          const folded = normaliseAliasId(raw, roots[index].alias)
-          const clash = roots.some(
-            (entry, position) => position !== index
-              && normaliseAliasId(entry.aliasId ?? entry.alias, entry.alias) === folded,
-          )
-          if (clash) return { kind: 'error', text: `Another root already uses the namespace \`${folded}\`.` }
-          roots[index] = { ...roots[index], aliasId: folded }
-          await store.write(workspace, roots)
+          const outcome = await store.updateRoots(workspace, (roots) => {
+            const index = findRootIndex(roots, target)
+            if (index === -1) return { error: `No attached repository matches \`${target}\`.` }
+            const folded = normaliseAliasId(raw, roots[index].alias)
+            const clash = roots.some(
+              (entry, position) => position !== index
+                && normaliseAliasId(entry.aliasId ?? entry.alias, entry.alias) === folded,
+            )
+            if (clash) return { error: `Another root already uses the namespace \`${folded}\`.` }
+            roots[index] = { ...roots[index], aliasId: folded }
+            return { roots, alias: roots[index].alias, folded }
+          })
+          if (outcome.error !== undefined) return { kind: 'error', text: outcome.error }
           await snapshot.refresh()
-          return { kind: 'success', text: `Skill namespace of \`${roots[index].alias}\` is now \`${folded}\`.` }
+          return {
+            kind: 'success',
+            text: `Skill namespace of \`${outcome.alias}\` is now \`${outcome.folded}\`.`,
+          }
         }
 
         if (action === 'build' || action === 'test') {
@@ -173,24 +210,27 @@ export function registerCommand({ ctx, commands, store, snapshot, configOf, logg
             })
             return { kind: 'success', text: `${action} commands:\n${lines.join('\n') || '(no attached repository)'}` }
           }
-          const index = findRootIndex(roots, target)
-          if (index === -1) return { kind: 'error', text: `No attached repository matches \`${target}\`.` }
-          const command = tokens.slice(2).join(' ').trim()
-          const previous = action === 'build' ? roots[index].build : roots[index].test
-          const next = normaliseCommand(command, previous)
-          if (next !== undefined && next.length > MAX_COMMAND_LENGTH) {
-            return { kind: 'error', text: `The command is longer than ${MAX_COMMAND_LENGTH} characters.` }
-          }
-          const updated = { ...roots[index], [action]: next }
-          if (next === undefined) delete updated[action]
-          roots[index] = updated
-          await store.write(workspace, roots)
+          const outcome = await store.updateRoots(workspace, (roots) => {
+            const index = findRootIndex(roots, target)
+            if (index === -1) return { error: `No attached repository matches \`${target}\`.` }
+            const command = tokens.slice(2).join(' ').trim()
+            const previous = action === 'build' ? roots[index].build : roots[index].test
+            const next = normaliseCommand(command, previous)
+            if (next !== undefined && next.length > MAX_COMMAND_LENGTH) {
+              return { error: `The command is longer than ${MAX_COMMAND_LENGTH} characters.` }
+            }
+            const updated = { ...roots[index], [action]: next }
+            if (next === undefined) delete updated[action]
+            roots[index] = updated
+            return { roots, alias: roots[index].alias, next }
+          })
+          if (outcome.error !== undefined) return { kind: 'error', text: outcome.error }
           await snapshot.refresh()
           return {
             kind: 'success',
-            text: next === undefined
-              ? `Cleared the ${action} override of \`${roots[index].alias}\`; detection applies again.`
-              : `${action} command of \`${roots[index].alias}\` is now \`${next}\`.`,
+            text: outcome.next === undefined
+              ? `Cleared the ${action} override of \`${outcome.alias}\`; detection applies again.`
+              : `${action} command of \`${outcome.alias}\` is now \`${outcome.next}\`.`,
           }
         }
 
@@ -217,11 +257,17 @@ export function registerCommand({ ctx, commands, store, snapshot, configOf, logg
           if (parsed !== 'up' && parsed !== 'down' && !Number.isInteger(parsed)) {
             return { kind: 'error', text: 'The position must be "up", "down" or an integer index.' }
           }
-          const moved = moveRoot(roots, target, parsed)
-          if (!moved.ok) return { kind: 'error', text: moved.reason }
-          await store.write(workspace, moved.roots)
+          const outcome = await store.updateRoots(workspace, (roots) => {
+            const moved = moveRoot(roots, target, parsed)
+            if (!moved.ok) return { error: moved.reason }
+            return { roots: moved.roots, index: moved.index }
+          })
+          if (outcome.error !== undefined) return { kind: 'error', text: outcome.error }
           await snapshot.refresh()
-          return { kind: 'success', text: `Moved to position ${moved.index + 1} of ${moved.roots.length}.` }
+          return {
+            kind: 'success',
+            text: `Moved to position ${outcome.index + 1} of ${outcome.roots.length}.`,
+          }
         }
 
         if (action === 'open' || action === 'reveal') {

@@ -260,6 +260,7 @@ async function buildState(deps, workspace, sessionId) {
       const test = typeof root.test === 'string' && root.test !== ''
         ? root.test
         : detected?.test?.command
+      const skills = typeof deps.snapshot.skillCountOf === 'function' ? deps.snapshot.skillCountOf(root.path) : undefined
       return {
         id: root.id,
         alias: root.alias,
@@ -267,6 +268,7 @@ async function buildState(deps, workspace, sessionId) {
         path: root.path,
         mode: root.mode,
         skillsEnabled: root.skillsEnabled === true,
+        ...(typeof skills === 'number' ? { skills } : {}),
         addedAt: root.addedAt,
         ...(typeof build === 'string' && build !== '' ? { build } : {}),
         ...(typeof test === 'string' && test !== '' ? { test } : {}),
@@ -324,7 +326,6 @@ async function mutate(deps, body) {
   }
 
   const key = canonicalKey(workspace)
-  const existing = (await deps.store.list(workspace)).map((root) => ({ ...root }))
   const config = typeof deps.config === 'function' ? deps.config() : deps.config
 
   if (action === 'search') {
@@ -332,158 +333,11 @@ async function mutate(deps, body) {
     return buildState(deps, workspace)
   }
 
-  if (action === 'attach') {
-    const requested = Array.isArray(body.paths)
-      ? body.paths
-      : typeof body.path === 'string' ? [body.path] : []
-    if (requested.length === 0) return { ok: false, error: 'attach needs a path' }
-
-    const target = String(requested[0]).trim()
-    if (canonicalKey(target) === key) {
-      return { ok: false, error: 'that is the workspace directory itself' }
-    }
-
-    const taken = new Set(existing.map((root) => root.alias.toLowerCase()))
-    const normalized = normalizeRoot({ path: target, alias: body.alias, mode: body.mode }, existing)
-    if (!normalized.ok) return { ok: false, error: normalized.reason }
-
-    const plan = planAttach(existing, [normalized.root], config?.maxRoots ?? 16)
-    if (plan.added === 0 && plan.replaced === 0) {
-      return { ok: false, error: `already attached, or the limit of ${config?.maxRoots ?? 16} roots is reached` }
-    }
-    await deps.store.write(workspace, sanitizeRoots(plan.roots))
-    await deps.snapshot.refresh()
-    return buildState(deps, workspace)
-  }
-
-  if (action === 'detach') {
-    const selector = typeof body.id === 'string' && body.id !== ''
-      ? body.id
-      : typeof body.alias === 'string' && body.alias !== ''
-        ? body.alias
-        : typeof body.path === 'string' ? body.path : ''
-    const index = findRootIndex(existing, selector)
-    if (index === -1) return { ok: false, error: 'no attached root matches that' }
-    const kept = existing.filter((_root, position) => position !== index)
-    await deps.store.write(workspace, kept)
-    await deps.snapshot.refresh()
-    return buildState(deps, workspace)
-  }
-
-  if (action === 'mode') {
-    const mode = body.mode
-    if (!MODES.includes(mode)) return { ok: false, error: `mode must be one of ${MODES.join(', ')}` }
-    const selector = typeof body.id === 'string' && body.id !== ''
-      ? body.id
-      : typeof body.alias === 'string' && body.alias !== ''
-        ? body.alias
-        : typeof body.path === 'string' ? body.path : ''
-    const index = findRootIndex(existing, selector)
-    if (index === -1) return { ok: false, error: 'no attached root matches that path' }
-    existing[index] = { ...existing[index], mode }
-    await deps.store.write(workspace, existing)
-    await deps.snapshot.refresh()
-    return buildState(deps, workspace)
-  }
-
-  if (action === 'alias') {
-    const alias = typeof body.alias === 'string' ? body.alias.trim() : ''
-    const selector = typeof body.id === 'string' && body.id !== '' ? body.id : body.path
-    if (alias === '') return { ok: false, error: 'alias needs a name' }
-    const index = findRootIndex(existing, typeof selector === 'string' ? selector : '')
-    if (index === -1) return { ok: false, error: 'no attached root matches that path' }
-    if (existing.some((root, position) => position !== index && root.alias.toLowerCase() === alias.toLowerCase())) {
-      return { ok: false, error: `another root already uses the alias "${alias}"` }
-    }
-    existing[index] = { ...existing[index], alias: aliasFor(alias) }
-    await deps.store.write(workspace, existing)
-    await deps.snapshot.refresh()
-    return buildState(deps, workspace)
-  }
-
-  if (action === 'skills') {
-    const selector = typeof body.id === 'string' && body.id !== ''
-      ? body.id
-      : typeof body.alias === 'string' && body.alias !== ''
-        ? body.alias
-        : typeof body.path === 'string' ? body.path : ''
-    const index = findRootIndex(existing, selector)
-    if (index === -1) return { ok: false, error: 'no attached root matches that' }
-    const next = typeof body.skillsEnabled === 'boolean' ? body.skillsEnabled : existing[index].skillsEnabled !== true
-    existing[index] = { ...existing[index], skillsEnabled: next }
-    await deps.store.write(workspace, existing)
-    await deps.snapshot.refresh()
-    return buildState(deps, workspace)
-  }
-
-  if (action === 'namespace') {
-    const aliasId = typeof body.aliasId === 'string' ? body.aliasId.trim() : ''
-    const selector = typeof body.id === 'string' && body.id !== '' ? body.id : body.path
-    if (aliasId === '') return { ok: false, error: 'namespace needs an aliasId' }
-    const index = findRootIndex(existing, typeof selector === 'string' ? selector : '')
-    if (index === -1) return { ok: false, error: 'no attached root matches that' }
-    const folded = normaliseAliasId(aliasId, existing[index].alias)
-    const clash = existing.some(
-      (root, position) => position !== index
-        && normaliseAliasId(root.aliasId ?? root.alias, root.alias) === folded,
-    )
-    if (clash) return { ok: false, error: `another root already uses the namespace "${folded}"` }
-    existing[index] = { ...existing[index], aliasId: folded }
-    await deps.store.write(workspace, existing)
-    await deps.snapshot.refresh()
-    return buildState(deps, workspace)
-  }
-
-  if (action === 'build') {
-    const selector = typeof body.id === 'string' && body.id !== ''
-      ? body.id
-      : typeof body.path === 'string' ? body.path : ''
-    const index = findRootIndex(existing, selector)
-    if (index === -1) return { ok: false, error: 'no attached root matches that' }
-    if (body.build === undefined && body.test === undefined) {
-      return { ok: false, error: 'build needs a build and/or test command (an empty string clears it)' }
-    }
-    const next = { ...existing[index] }
-    for (const key of ['build', 'test']) {
-      if (body[key] === undefined) continue
-      const value = String(body[key]).trim().slice(0, 300)
-      if (value === '') delete next[key]
-      else next[key] = value
-    }
-    existing[index] = next
-    await deps.store.write(workspace, existing)
-    await deps.snapshot.refresh()
-    return buildState(deps, workspace)
-  }
-
-  if (action === 'move') {
-    const selector = typeof body.id === 'string' && body.id !== ''
-      ? body.id
-      : typeof body.alias === 'string' && body.alias !== ''
-        ? body.alias
-        : typeof body.path === 'string' ? body.path : ''
-    const position = body.position === 'up' || body.position === 'down'
-      ? body.position
-      : Number(body.position)
-    if (position !== 'up' && position !== 'down' && !Number.isInteger(position)) {
-      return { ok: false, error: 'position must be "up", "down" or an integer index' }
-    }
-    const moved = moveRoot(existing, selector, position)
-    if (!moved.ok) return { ok: false, error: moved.reason }
-    await deps.store.write(workspace, moved.roots)
-    await deps.snapshot.refresh()
-    return buildState(deps, workspace)
-  }
-
   if (action === 'reveal') {
-    const selector = typeof body.id === 'string' && body.id !== ''
-      ? body.id
-      : typeof body.alias === 'string' && body.alias !== ''
-        ? body.alias
-        : typeof body.path === 'string' ? body.path : ''
-    const index = findRootIndex(existing, selector)
+    const roots = sanitizeRoots(await deps.store.list(workspace))
+    const index = findRootIndex(roots, selectorOf(body))
     if (index === -1) return { ok: false, error: 'no attached root matches that' }
-    const target = existing[index].path
+    const target = roots[index].path
     const command = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open'
     try {
       const { spawn } = await import('node:child_process')
@@ -494,7 +348,156 @@ async function mutate(deps, body) {
     return { ok: true, opened: target }
   }
 
-  return { ok: false, error: `unknown action "${action}"` }
+  // Every other action replaces the root list, so its read and its write happen
+  // in one store transaction: two windows used to read the same list and each
+  // write a full replacement, so the later write erased the earlier change.
+  const outcome = await deps.store.updateRoots(
+    workspace,
+    (existing) => applyAction(action, body, existing, { key, config }),
+  )
+
+  if (outcome?.error !== undefined) return { ok: false, error: outcome.error }
+  await deps.snapshot.refresh()
+  return buildState(deps, workspace)
+}
+
+/**
+ * The identifier a panel request uses to name one root.
+ *
+ * `attach` and `alias` do not come through here: their `alias` field is the new
+ * name, not a selector.
+ *
+ * @param {any} body
+ * @returns {string} the selector, or an empty string.
+ */
+function selectorOf(body) {
+  if (typeof body?.id === 'string' && body.id !== '') return body.id
+  if (typeof body?.alias === 'string' && body.alias !== '') return body.alias
+  return typeof body?.path === 'string' ? body.path : ''
+}
+
+/**
+ * Apply one mutating action to a copy of the root list.
+ *
+ * Runs inside the store transaction, between the read and the write, so it must
+ * stay synchronous. Returns `{ roots }` to persist the new list, or `{ error }`
+ * to refuse without touching the store.
+ *
+ * @param {string} action
+ * @param {any} body
+ * @param {object[]} existing - a mutable copy of the attached roots.
+ * @param {{ key: string, config: any }} context
+ * @returns {{ roots?: object[], error?: string }}
+ */
+function applyAction(action, body, existing, context) {
+  const { key, config } = context
+
+  if (action === 'attach') {
+    const requested = Array.isArray(body.paths)
+      ? body.paths
+      : typeof body.path === 'string' ? [body.path] : []
+    if (requested.length === 0) return { error: 'attach needs a path' }
+
+    const target = String(requested[0]).trim()
+    if (canonicalKey(target) === key) {
+      return { error: 'that is the workspace directory itself' }
+    }
+
+    const normalized = normalizeRoot({ path: target, alias: body.alias, mode: body.mode }, existing)
+    if (!normalized.ok) return { error: normalized.reason }
+
+    const plan = planAttach(existing, [normalized.root], config?.maxRoots ?? 16)
+    if (plan.added.length === 0 && plan.replaced.length === 0) {
+      return { error: `already attached, or the limit of ${config?.maxRoots ?? 16} roots is reached` }
+    }
+    return { roots: plan.roots }
+  }
+
+  if (action === 'detach') {
+    const index = findRootIndex(existing, selectorOf(body))
+    if (index === -1) return { error: 'no attached root matches that' }
+    return { roots: existing.filter((_root, position) => position !== index) }
+  }
+
+  if (action === 'mode') {
+    const mode = body.mode
+    if (!MODES.includes(mode)) return { error: `mode must be one of ${MODES.join(', ')}` }
+    const index = findRootIndex(existing, selectorOf(body))
+    if (index === -1) return { error: 'no attached root matches that path' }
+    existing[index] = { ...existing[index], mode }
+    return { roots: existing }
+  }
+
+  if (action === 'alias') {
+    const alias = typeof body.alias === 'string' ? body.alias.trim() : ''
+    const selector = typeof body.id === 'string' && body.id !== '' ? body.id : body.path
+    if (alias === '') return { error: 'alias needs a name' }
+    const index = findRootIndex(existing, typeof selector === 'string' ? selector : '')
+    if (index === -1) return { error: 'no attached root matches that path' }
+    if (existing.some((root, position) => position !== index && root.alias.toLowerCase() === alias.toLowerCase())) {
+      return { error: `another root already uses the alias "${alias}"` }
+    }
+    existing[index] = { ...existing[index], alias: aliasFor(alias) }
+    return { roots: existing }
+  }
+
+  if (action === 'skills') {
+    const index = findRootIndex(existing, selectorOf(body))
+    if (index === -1) return { error: 'no attached root matches that' }
+    const next = typeof body.skillsEnabled === 'boolean' ? body.skillsEnabled : existing[index].skillsEnabled !== true
+    existing[index] = { ...existing[index], skillsEnabled: next }
+    return { roots: existing }
+  }
+
+  if (action === 'namespace') {
+    const aliasId = typeof body.aliasId === 'string' ? body.aliasId.trim() : ''
+    const selector = typeof body.id === 'string' && body.id !== '' ? body.id : body.path
+    if (aliasId === '') return { error: 'namespace needs an aliasId' }
+    const index = findRootIndex(existing, typeof selector === 'string' ? selector : '')
+    if (index === -1) return { error: 'no attached root matches that' }
+    const folded = normaliseAliasId(aliasId, existing[index].alias)
+    const clash = existing.some(
+      (root, position) => position !== index
+        && normaliseAliasId(root.aliasId ?? root.alias, root.alias) === folded,
+    )
+    if (clash) return { error: `another root already uses the namespace "${folded}"` }
+    existing[index] = { ...existing[index], aliasId: folded }
+    return { roots: existing }
+  }
+
+  if (action === 'build') {
+    const selector = typeof body.id === 'string' && body.id !== ''
+      ? body.id
+      : typeof body.path === 'string' ? body.path : ''
+    const index = findRootIndex(existing, selector)
+    if (index === -1) return { error: 'no attached root matches that' }
+    if (body.build === undefined && body.test === undefined) {
+      return { error: 'build needs a build and/or test command (an empty string clears it)' }
+    }
+    const next = { ...existing[index] }
+    for (const field of ['build', 'test']) {
+      if (body[field] === undefined) continue
+      const value = String(body[field]).trim().slice(0, 300)
+      if (value === '') delete next[field]
+      else next[field] = value
+    }
+    existing[index] = next
+    return { roots: existing }
+  }
+
+  if (action === 'move') {
+    const position = body.position === 'up' || body.position === 'down'
+      ? body.position
+      : Number(body.position)
+    if (position !== 'up' && position !== 'down' && !Number.isInteger(position)) {
+      return { error: 'position must be "up", "down" or an integer index' }
+    }
+    const moved = moveRoot(existing, selectorOf(body), position)
+    if (!moved.ok) return { error: moved.reason }
+    return { roots: moved.roots }
+  }
+
+  return { error: `unknown action "${action}"` }
 }
 
 /**
@@ -533,8 +536,11 @@ function registerBrowseRoutes(ctx, deps, webServer) {
 
   const browseHandler = (request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
-    resolveRoot(deps, url).then(
-      async (resolved) => {
+    // `.then(onFulfilled).catch(...)`: a `then(onFulfilled, onRejected)` pair
+    // does not catch a throw from the async handler itself, which used to leave
+    // the request hanging and the rejection unhandled.
+    resolveRoot(deps, url)
+      .then(async (resolved) => {
         if (!resolved.ok) {
           respond(response, resolved.status, { ok: false, error: resolved.error })
           return
@@ -545,15 +551,14 @@ function registerBrowseRoutes(ctx, deps, webServer) {
           alias: resolved.root.alias,
           root: resolved.root.path,
         })
-      },
-      (error) => respond(response, 500, { ok: false, error: describeError(error) }),
-    )
+      })
+      .catch((error) => respond(response, 500, { ok: false, error: describeError(error) }))
   }
 
   const fileHandler = (request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
-    resolveRoot(deps, url).then(
-      async (resolved) => {
+    resolveRoot(deps, url)
+      .then(async (resolved) => {
         if (!resolved.ok) {
           respond(response, resolved.status, { ok: false, error: resolved.error })
           return
@@ -564,9 +569,8 @@ function registerBrowseRoutes(ctx, deps, webServer) {
           alias: resolved.root.alias,
           root: resolved.root.path,
         })
-      },
-      (error) => respond(response, 500, { ok: false, error: describeError(error) }),
-    )
+      })
+      .catch((error) => respond(response, 500, { ok: false, error: describeError(error) }))
   }
 
   for (const [path, handler] of [[BROWSE_ROUTE, browseHandler], [FILE_ROUTE, fileHandler]]) {

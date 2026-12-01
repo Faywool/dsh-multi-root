@@ -107,6 +107,40 @@ async function skillsOfRoot(root) {
 }
 
 /**
+ * Count the skills one root contributes, without reading their bodies.
+ *
+ * The prompt table and the panel want a number, not descriptions, and both are
+ * built on a five-second refresh: stat'ing `SKILL.md` keeps that refresh from
+ * re-reading every skill in every attached repository. A directory counts when
+ * `skillsOfRoot` would accept it, so the number matches the provider's list.
+ *
+ * @param {{ path: string }} root - an attached root.
+ * @returns {Promise<number>} how many skills the root ships.
+ */
+export async function countSkills(root) {
+  let total = 0
+  for (const relative of SKILL_DIRECTORIES) {
+    const directory = join(root.path, relative)
+    let entries
+    try {
+      entries = await readdir(directory, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+      try {
+        const info = await stat(join(directory, entry.name, 'SKILL.md'))
+        if (info.isFile() && info.size <= MAX_SKILL_BYTES) total += 1
+      } catch {
+        // A directory without a readable SKILL.md contributes nothing.
+      }
+    }
+  }
+  return total
+}
+
+/**
  * Turn a label into the kebab-case grammar DSH accepts for skill names.
  *
  * The host validates every candidate name against

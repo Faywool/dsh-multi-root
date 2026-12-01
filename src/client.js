@@ -675,8 +675,17 @@
                   h('div', { className: 'mr-line' },
                     h('span', { className: 'mr-alias', title: 'id ' + root.id + (root.aliasId ? ' · 技能命名空间 ' + root.aliasId : '') }, root.alias),
                     h('span', { className: 'mr-badge', 'data-mode': root.mode }, formatMode(root.mode)),
-                    h('span', { className: 'mr-badge', 'data-mode': root.skillsEnabled === true ? 'readwrite' : 'readonly' },
-                      root.skillsEnabled === true ? 'skills' : 'no skills'),
+                    h('span', {
+                      className: 'mr-badge',
+                      'data-mode': root.skillsEnabled === true ? 'readwrite' : 'readonly',
+                      title: root.skillsEnabled === true
+                        ? (typeof root.skills === 'number'
+                          ? root.skills + ' 个技能来自这个仓库'
+                          : '技能已共享，但仓库里没有找到技能')
+                        : '这个仓库的技能没有共享给会话',
+                    }, root.skillsEnabled === true
+                      ? (typeof root.skills === 'number' ? 'skills ' + root.skills : 'skills')
+                      : 'no skills'),
                     root.git === null || root.git === undefined
                       ? null
                       : h('span', { className: 'mr-git' },
@@ -946,7 +955,7 @@
           ['插件状态', config.enabled === false ? '已关闭（插件不注册工具、不注入提示词）' : '已启用'],
           ['每个工作区的上限', config.maxRoots === undefined ? '16' : String(config.maxRoots)],
           ['注入提示词', config.injectPrompt === false ? '否' : '是'],
-          ['提示词预算', (config.promptMaxChars === undefined ? 4000 : config.promptMaxChars) + ' 字符'],
+          ['提示词预算', (config.promptMaxChars === undefined ? 30000 : config.promptMaxChars) + ' 字符'],
           ['显示 git 状态', config.showGit === false ? '否' : '是'],
         ]
         var cells = rows.map(function (row) {

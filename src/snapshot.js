@@ -13,9 +13,19 @@ import { report, describeError } from './util.js'
 import { workspaceKey } from './context.js'
 import { readRootAgentsFile } from './browse.js'
 import { detectCommands } from './build.js'
+import { countSkills } from './skills.js'
 
 /** How often the mirror re-reads the store. */
 const REFRESH_INTERVAL_MS = 5000
+
+/**
+ * How long a root's skill count is reused.
+ *
+ * Counting stats one file per skill, so redoing it for every root on every
+ * refresh would turn a cheap poll into a directory walk. A root's skills change
+ * when a person adds or removes one, not between two timer ticks.
+ */
+const SKILL_COUNT_TTL_MS = 30_000
 
 export class RootSnapshot {
   /** @type {InstanceType<import('./store.js').RootStore>} */
@@ -30,19 +40,27 @@ export class RootSnapshot {
   #agentsByRoot = new Map()
   /** @type {Map<string, object>} root path → detected build/test commands */
   #commandsByRoot = new Map()
+  /** @type {Map<string, { count: number, at: number }>} root path → skills it contributes */
+  #skillsByRoot = new Map()
   /** @type {boolean} */
   #ready = false
+  /** @type {Promise<void> | undefined} the refresh in flight, if any. */
+  #refreshing
+  /** @type {(() => { showGit?: boolean }) | undefined} */
+  #configOf
 
   /**
    * @param {object} options - dependencies.
    * @param {InstanceType<import('./store.js').RootStore>} options.store - the backing store.
    * @param {import('./git.js').GitStatusCache} [options.git] - optional git reporter.
    * @param {object} [options.logger] - a logger.
+   * @param {() => { showGit?: boolean }} [options.configOf] - reads the live config.
    */
-  constructor({ store, git, logger }) {
+  constructor({ store, git, logger, configOf }) {
     this.#store = store
     this.#git = git
     this.#logger = logger
+    this.#configOf = configOf
   }
 
   /** @returns {boolean} whether at least one successful read has happened. */
@@ -52,9 +70,28 @@ export class RootSnapshot {
 
   /**
    * Re-read every workspace entry and warm git metadata for the roots.
+   *
+   * Refreshes are coalesced: the timer, every tool call and every panel poll
+   * ask for one, and a slow root (network share, cold `git`) would otherwise
+   * stack a second full scan on top of the first and let whichever finished
+   * last win. Concurrent callers await the same run.
+   *
    * @returns {Promise<void>} resolves when the mirror is current.
    */
-  async refresh() {
+  refresh() {
+    if (this.#refreshing !== undefined) return this.#refreshing
+    const run = this.#runRefresh().finally(() => {
+      if (this.#refreshing === run) this.#refreshing = undefined
+    })
+    this.#refreshing = run
+    return run
+  }
+
+  /**
+   * One refresh pass.
+   * @returns {Promise<void>} resolves when the mirror is current.
+   */
+  async #runRefresh() {
     try {
       const entries = await this.#store.entries()
       const next = new Map()
@@ -63,12 +100,15 @@ export class RootSnapshot {
       }
       this.#byWorkspace = next
       this.#ready = true
-      if (this.#git !== undefined) {
-        const directories = entries.flatMap((entry) => entry.roots.map((root) => root.path))
+      const directories = entries.flatMap((entry) => entry.roots.map((root) => root.path))
+      // The git column is optional: with it off the panel never reads a status,
+      // so spawning one `git status` per root every five seconds is pure cost.
+      if (this.#git !== undefined && this.#configOf?.()?.showGit !== false) {
         await this.#git.warm(directories)
       }
-      await this.#readAgentsFiles(entries.flatMap((entry) => entry.roots.map((root) => root.path)))
-      await this.#detectCommands(entries.flatMap((entry) => entry.roots.map((root) => root.path)))
+      await this.#readAgentsFiles(directories)
+      await this.#detectCommands(directories)
+      await this.#countSkills(entries.flatMap((entry) => entry.roots))
     } catch (error) {
       report(this.#logger, 'info', `could not refresh attached roots: ${describeError(error)}`)
     }
@@ -138,6 +178,49 @@ export class RootSnapshot {
   }
 
   /**
+   * Count each root's skills, for the tables that say how many it contributes.
+   *
+   * Only roots with sharing switched on are counted: the column exists to show
+   * what a root adds to the session, and an off root adds nothing regardless of
+   * what it ships. Counts are reused for `SKILL_COUNT_TTL_MS`, and an entry
+   * disappears the moment sharing is switched off, so turning it back on counts
+   * again instead of serving a stale number.
+   *
+   * @param {{ path: string, skillsEnabled?: boolean }[]} roots - every attached root.
+   * @returns {Promise<void>}
+   */
+  async #countSkills(roots) {
+    const now = Date.now()
+    const live = new Set()
+    for (const root of roots) {
+      if (root.skillsEnabled !== true) continue
+      if (live.has(root.path)) continue
+      live.add(root.path)
+      const cached = this.#skillsByRoot.get(root.path)
+      if (cached !== undefined && now - cached.at < SKILL_COUNT_TTL_MS) continue
+      let count = 0
+      try {
+        count = await countSkills(root)
+      } catch {
+        // An unreadable root simply contributes no skills.
+      }
+      this.#skillsByRoot.set(root.path, { count, at: now })
+    }
+    for (const path of [...this.#skillsByRoot.keys()]) {
+      if (!live.has(path)) this.#skillsByRoot.delete(path)
+    }
+  }
+
+  /**
+   * The number of skills one root contributes, from memory.
+   * @param {string} directory - an absolute root path.
+   * @returns {number | undefined} the count, or undefined when sharing is off.
+   */
+  skillCountOf(directory) {
+    return this.#skillsByRoot.get(directory)?.count
+  }
+
+  /**
    * Every attached root, across all workspaces.
    *
    * The readonly guard needs this: when a tool names an absolute path it does
@@ -187,7 +270,9 @@ export class RootSnapshot {
     if (typeof timer?.unref === 'function') timer.unref()
     const stop = () => clearInterval(timer)
     try {
-      ctx.effect(stop)
+      // Cordis runs the body now and keeps the returned function as the
+      // disposer; passing `stop` itself would clear the timer immediately.
+      ctx.effect(() => stop)
     } catch {
       // Without an effect API the timer still exists; it is unref'd either way.
     }

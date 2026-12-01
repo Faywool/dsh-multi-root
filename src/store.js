@@ -15,11 +15,20 @@
  * @module dsh-multi-root/store
  */
 
+import { mkdir, open, stat, unlink } from 'node:fs/promises'
+import { dirname } from 'node:path'
+
 import { canonicalKey, readJsonFile, report, describeError, quarantine, writeJsonFileAtomic } from './util.js'
 import { sanitizeRoots } from './roots.js'
 
 /** Schema version written into the store. */
 export const STORE_VERSION = 2
+
+/** How long a writer waits for another process's lock, in milliseconds. */
+const LOCK_WAIT_MS = 2000
+
+/** A lock older than this is assumed to belong to a process that died. */
+const LOCK_STALE_MS = 10_000
 
 /**
  * Coerce whatever was on disk into the document shape this module writes.
@@ -69,6 +78,10 @@ export class RootStore {
   #logger
   /** @type {Promise<unknown>} */
   #chain = Promise.resolve()
+  /** @type {object | undefined} the last document that could be read. */
+  #lastDocument
+  /** @type {boolean} whether this instance currently holds the file lock. */
+  #inLock = false
 
   /**
    * @param {{ file: string, logger?: object }} options - store location and a logger.
@@ -87,8 +100,8 @@ export class RootStore {
    * Read and coerce the document, quarantining it if it cannot be parsed.
    *
    * A document that needed upgrading (legacy version, legacy key spelling) is
-   * written back immediately, because both upgrades mint stable identities: the
-   * ids of roots and the canonical key of each workspace.
+   * written back under the store lock, because both upgrades mint stable
+   * identities: the ids of roots and the canonical key of each workspace.
    *
    * @returns {Promise<{ version: number, workspaces: Record<string, { path: string, roots: object[], searchEnabled: boolean, updatedAt: string }> }>} the current document.
    */
@@ -98,37 +111,153 @@ export class RootStore {
       const backup = await quarantine(this.#file)
       report(this.#logger, 'warn',
         `store was not valid JSON; starting empty${backup === undefined ? '' : ` (kept the damaged copy at ${backup})`}`)
-      return coerceDocument(undefined).document
+      const empty = coerceDocument(undefined).document
+      this.#lastDocument = empty
+      return empty
     }
     const { document, rekeyed } = coerceDocument(value)
+    this.#lastDocument = document
     const legacyVersion = value !== undefined && value !== null && value.version !== STORE_VERSION
-    if (legacyVersion || rekeyed) {
-      try {
-        await writeJsonFileAtomic(this.#file, document)
-      } catch (error) {
-        report(this.#logger, 'warn', `store upgrade could not be persisted: ${describeError(error)}`)
-      }
+    // Upgrades are persisted under the same lock as every other mutation. A
+    // bare read-then-write here could roll back an attachment another window
+    // saved between our read and our write.
+    if ((legacyVersion || rekeyed) && !this.#inLock) {
+      await this.#persistUpgrade()
     }
     return document
   }
 
   /**
-   * Run a mutation against the document and persist the result.
+   * Write a coerced document back to disk when it needed upgrading.
    *
-   * The mutator runs between a read and a write on the serialised chain, so it
-   * must be synchronous and must not perform I/O of its own.
+   * Re-reads inside the lock, so two windows upgrading the same legacy file
+   * write it once instead of racing.
+   *
+   * @returns {Promise<void>}
+   */
+  async #persistUpgrade() {
+    try {
+      await this.#withLock(async () => {
+        const { value, damaged } = await readJsonFile(this.#file)
+        if (damaged) return
+        const { document, rekeyed } = coerceDocument(value)
+        const legacyVersion = value !== undefined && value !== null && value.version !== STORE_VERSION
+        if (!legacyVersion && !rekeyed) return
+        await writeJsonFileAtomic(this.#file, document)
+        this.#lastDocument = document
+      })
+    } catch (error) {
+      report(this.#logger, 'warn', `store upgrade could not be persisted: ${describeError(error)}`)
+    }
+  }
+
+  /**
+   * Take the cross-process lock, or give up after {@link LOCK_WAIT_MS}.
+   *
+   * The lock is an exclusively created sibling file: cheap enough for a store
+   * written once per user action, and visible to every DSH window. Giving up
+   * (or failing to create it at all) degrades to the old unlocked behaviour
+   * rather than blocking the feature.
+   *
+   * @returns {Promise<(() => Promise<void>) | undefined>} the release function, undefined when unlocked.
+   */
+  async #acquireLock() {
+    const lock = `${this.#file}.lock`
+    const deadline = Date.now() + LOCK_WAIT_MS
+    try {
+      await mkdir(dirname(this.#file), { recursive: true })
+    } catch {
+      // writeJsonFileAtomic creates it for the write itself.
+    }
+    for (;;) {
+      try {
+        const handle = await open(lock, 'wx')
+        try {
+          await handle.writeFile(`${process.pid}\n${Date.now()}\n`)
+        } catch {
+          // An empty lock file is still a lock.
+        }
+        await handle.close()
+        return async () => {
+          try {
+            await unlink(lock)
+          } catch {
+            // Someone else already cleaned up a lock we no longer own.
+          }
+        }
+      } catch (error) {
+        if (error?.code !== 'EEXIST') return undefined
+        if (Date.now() >= deadline) return undefined
+        try {
+          const info = await stat(lock)
+          if (Date.now() - info.mtimeMs > LOCK_STALE_MS) {
+            await unlink(lock).catch(() => {})
+            continue
+          }
+        } catch {
+          // The lock vanished between open() and stat(); retry immediately.
+          continue
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20 + Math.random() * 30))
+      }
+    }
+  }
+
+  /**
+   * Run an operation while holding the cross-process lock.
    *
    * @template T
-   * @param {(document: ReturnType<typeof coerceDocument>) => T} mutate - the change.
+   * @param {() => Promise<T>} run - the operation.
+   * @returns {Promise<T>} its result.
+   */
+  async #withLock(run) {
+    const release = await this.#acquireLock()
+    this.#inLock = true
+    try {
+      return await run()
+    } finally {
+      this.#inLock = false
+      if (release !== undefined) await release()
+    }
+  }
+
+  /**
+   * Read the document, falling back to the last good copy when the file cannot
+   * be read (another program holding it open, a transient EACCES).
+   *
+   * Mutations deliberately do not use this: writing on top of a read that
+   * failed would replace a good store with an empty one.
+   *
+   * @returns {Promise<object>} the current document.
+   */
+  async #readTolerant() {
+    try {
+      return await this.read()
+    } catch (error) {
+      report(this.#logger, 'warn',
+        `store could not be read; serving the last known roots: ${describeError(error)}`)
+      return this.#lastDocument ?? coerceDocument(undefined).document
+    }
+  }
+
+  /**
+   * Run a mutation against the document and persist the result.
+   *
+   * The mutator runs between a read and a write while the cross-process lock is
+   * held, so it may be async but must stay short: another window is waiting.
+   *
+   * @template T
+   * @param {(document: ReturnType<typeof coerceDocument>) => T | Promise<T>} mutate - the change.
    * @returns {Promise<T>} whatever the mutator returned.
    */
   async update(mutate) {
-    const run = this.#chain.then(async () => {
+    const run = this.#chain.then(() => this.#withLock(async () => {
       const document = await this.read()
-      const result = mutate(document)
+      const result = await mutate(document)
       await writeJsonFileAtomic(this.#file, document)
+      this.#lastDocument = document
       return result
-    })
+    }))
     // Keep the chain alive after a failure, otherwise one rejected write would
     // poison every later call.
     this.#chain = run.catch((error) => {
@@ -138,12 +267,52 @@ export class RootStore {
   }
 
   /**
+   * Read-modify-write of one workspace's roots, under the store lock.
+   *
+   * Every caller that used to do `list()` / change / `write()` (attach, detach,
+   * rename, mode, move…) raced with another DSH window doing the same: both
+   * read the same list, both wrote a full replacement, and the later write
+   * erased the earlier one. Doing the whole sequence inside the lock makes the
+   * read and the write see the same state.
+   *
+   * The mutator may be async (path checks stat the filesystem) but runs while
+   * the lock is held, so it should stay short. Return `{ roots }` to persist a
+   * new list; omit `roots` to leave the store untouched (a refusal).
+   *
+   * @template T
+   * @param {string} workspacePath - absolute workspace directory.
+   * @param {(roots: object[]) => T | Promise<T>} mutate - the change.
+   * @returns {Promise<T>} whatever the mutator returned.
+   */
+  async updateRoots(workspacePath, mutate) {
+    return this.update(async (document) => {
+      const key = canonical(workspacePath)
+      const existing = document.workspaces[key]
+      const roots = existing === undefined ? [] : existing.roots.map((root) => ({ ...root }))
+      const outcome = await mutate(roots)
+      if (outcome === null || typeof outcome !== 'object' || outcome.roots === undefined) return outcome
+      const next = sanitizeRoots(outcome.roots)
+      if (next.length === 0) {
+        delete document.workspaces[key]
+      } else {
+        document.workspaces[key] = {
+          path: existing?.path ?? workspacePath,
+          roots: next,
+          searchEnabled: existing?.searchEnabled !== false,
+          updatedAt: new Date().toISOString(),
+        }
+      }
+      return outcome
+    })
+  }
+
+  /**
    * The roots attached to one workspace.
    * @param {string} workspacePath - absolute workspace directory.
    * @returns {Promise<{ alias: string, path: string, mode: string }[]>} attached roots.
    */
   async list(workspacePath) {
-    const document = await this.read()
+    const document = await this.#readTolerant()
     const entry = document.workspaces[canonical(workspacePath)]
     return entry === undefined ? [] : entry.roots.map((root) => ({ ...root }))
   }
@@ -180,7 +349,7 @@ export class RootStore {
    * @returns {Promise<boolean>} the flag.
    */
   async searchEnabled(workspacePath) {
-    const document = await this.read()
+    const document = await this.#readTolerant()
     const entry = document.workspaces[canonical(workspacePath)]
     return entry === undefined ? true : entry.searchEnabled !== false
   }
@@ -215,7 +384,7 @@ export class RootStore {
    * @returns {Promise<{ path: string, roots: { alias: string, path: string, mode: string }[], searchEnabled: boolean }[]>} the entries.
    */
   async entries() {
-    const document = await this.read()
+    const document = await this.#readTolerant()
     return Object.values(document.workspaces).map((entry) => ({
       path: entry.path,
       roots: entry.roots.map((root) => ({ ...root })),

@@ -16,7 +16,7 @@
  * @module dsh-multi-root/readonly-guard
  */
 
-import { canonicalKey, describeError, noteFailure } from './util.js'
+import { canonicalKey, describeError, noteDiagnostic, noteFailure } from './util.js'
 
 /** Tool names whose arguments name a filesystem target that must be writable. */
 const WRITE_TOOLS = new Set([
@@ -42,13 +42,19 @@ const MAX_DEPTH = 4
 const MAX_PATHS = 24
 
 /**
- * Whether a string looks like an absolute Windows or UNC path.
+ * Whether a string looks like an absolute path.
+ *
+ * Both spellings are recognised on every platform: a Windows drive or UNC path,
+ * and a POSIX path. The old check only knew the former, so on macOS and Linux
+ * every absolute path was treated as relative and the guard let it through.
+ * Recognising a string that is not really a path is harmless — it is resolved
+ * and compared, finds no match, and the call proceeds.
  *
  * @param {string} value - the candidate.
  * @returns {boolean} true when it is absolute.
  */
 function looksAbsolute(value) {
-  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\') || value.startsWith('/')
 }
 
 /**
@@ -146,7 +152,7 @@ export function installReadOnlyGuard({ ctx, snapshot, logger }) {
   const register = (tools) => {
     if (typeof tools?.guard !== 'function') return false
     tools.guard(guardFunction)
-    noteFailure('readonly guard registered')
+    noteDiagnostic('readonly guard registered')
     return true
   }
   try {

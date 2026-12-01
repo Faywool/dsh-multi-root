@@ -8,6 +8,11 @@ All notable changes to this plugin are recorded here. The format follows
 
 ### Added
 
+- A root that shares its skills now reports how many: a `skills` column in the
+  prompt table (only present while some root shares), `skills N` on the panel
+  badge, and `skills:on(N)` in `/multi-root list`. The count stats `SKILL.md`
+  without reading it, is cached for 30 s, and disappears as soon as the switch
+  goes off so turning it back on cannot serve a stale number.
 - `workspace_grep` tool: search file *contents* across every attached root in one
   call, with `glob`, `regex`, `ignoreCase`, `context`, `alias` and `maxResults`.
   Output groups matches by root and always ends with a trailer (files visited,
@@ -33,10 +38,57 @@ All notable changes to this plugin are recorded here. The format follows
 
 ### Fixed
 
+- Contributions registered through `ctx.effect()` were unregistered the moment
+  they were made: the effect body ran immediately and *called* the disposer
+  instead of returning it to the fiber. The prompt section holding the root
+  table, the settings form, the session-directory listener and the five-second
+  refresh all disappeared before `apply()` returned, without an error. `guard()`
+  and the snapshot timer now hand over the disposer (`ctx.effect(() => dispose)`).
+- Refresh passes are coalesced. The tool, the panel poll and the timer could ask
+  at the same time; on a slow root a second full scan (store read, `git status`
+  per root, `AGENTS.md` re-read, build detection) stacked on the first and
+  whichever finished last won. Concurrent callers now await one in-flight pass,
+  and `git status` is not spawned at all while the git column is off.
+- The store takes a cross-process lock (`<store>.json.lock`) and performs every
+  read-modify-write of one workspace's roots inside it (`updateRoots`). Two DSH
+  windows attaching at once used to read the same list, each write a full
+  replacement, and the later write erased the earlier one. The panel,
+  `workspace_roots` and `/multi-root` all go through it. The lock gives up after
+  two seconds (degrading to the old unlocked behaviour) and takes over a lock
+  older than ten seconds, so a dead process cannot freeze the panel.
+- The legacy-document upgrade is persisted under that lock too, so a read-time
+  rewrite cannot roll back an attachment another window just saved. Reads fall
+  back to the last good copy when the file cannot be opened (Windows sharing
+  violations); writes still fail loudly rather than overwrite a good store with
+  an empty one.
+- `workspace_grep`'s `maxResults` is a hard cap again. Reaching it only broke the
+  inner directory loop, so the search kept walking further directories and
+  reading files until the twelve-second budget ran out, returning more matches
+  than asked for.
+- `devReload` watched the copy the host materialises in a temporary directory —
+  an *output* of `rebuilt()`, not its input — so editing `src/client.js` could
+  never trigger it. It now watches the shipped source bundle.
+- `workspace_roots` and `/multi-root` compared `plan.replaced` (an array) with
+  `0`, so the "already attached / limit reached" refusal was unreachable; the
+  same path printed ``Attached `undefined` `` when the stored path needed
+  trailing-separator normalisation.
+- The `readonly` guard only recognised Windows and UNC absolute paths, so on
+  macOS and Linux every absolute path was treated as relative and let through.
+  It also recorded its success message in the failure log.
+- The panel's `browse` / `file` handlers used `then(onFulfilled, onRejected)`,
+  which cannot catch a throw from the async fulfilment callback: the request hung
+  without a response and the rejection surfaced as unhandled.
 - The store now keys workspaces through `canonicalKey`, the same spelling the
   routes and tools use. Documents written with the older backslash keys are
   re-keyed on first read and written back, so an existing root list cannot look
   empty after the upgrade.
+
+### Changed
+
+- The default `promptMaxChars` is 30000, not 4000. The budget covers the root
+  table *and* every root's `AGENTS.md` notes, and the notes are all-or-nothing:
+  at 4000 a handful of repositories with real `AGENTS.md` files made all of them
+  disappear at once, with the table still rendering normally.
 
 ## [0.1.0] - 2026-11-12
 

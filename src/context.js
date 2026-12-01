@@ -110,13 +110,11 @@ export function guard(ctx, label, register) {
     const dispose = register()
     if (typeof dispose === 'function') {
       try {
-        ctx.effect(() => {
-          try {
-            dispose()
-          } catch {
-            // A failing disposer at teardown must not fail the unload.
-          }
-        })
+        // Cordis runs the effect body immediately and collects what it returns
+        // as the disposer. Returning `dispose` hands the teardown to the fiber;
+        // calling it inside the body would unregister the contribution the
+        // instant it was made.
+        ctx.effect(() => dispose)
       } catch {
         // Without an effect API the registration still works; it just will not
         // be torn down if this bundle is reloaded.

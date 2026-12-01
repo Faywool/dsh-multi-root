@@ -37,7 +37,10 @@ export const DEFAULTS = Object.freeze({
   enabled: true,
   maxRoots: 16,
   injectPrompt: true,
-  promptMaxChars: 4000,
+  // The budget covers the table *and* the per-root AGENTS.md notes, which are
+  // all-or-nothing: too small a cap silently drops every repository's rules.
+  // Six roots with substantial AGENTS.md files reach ~20k characters.
+  promptMaxChars: 30000,
   showGit: true,
   // On by default: an installed bundle never changes on disk, so the watcher
   // costs one idle fs.watch handle, while a `link:` checkout gets hot reload
